@@ -166,11 +166,35 @@ def parse_candidate_page(
         if not title and soup.title:
             title = soup.title.get_text(" ", strip=True)
 
-        # Capture spec tables / highlights on Flipkart & Croma
+        # Capture spec tables / highlights on Flipkart & Croma (both table and div-based layouts)
         for row in soup.select("table tr, li._7eSDEz, li.J\\+igdf, .cp-specification li, .pdp-product-description-content li"):
             txt = row.get_text(" ", strip=True)
             if txt and len(txt) < 240:
                 specs_text_parts.append(txt)
+
+        # Capture Flipkart's modern div-based Specifications section / Model Name & Model ID lines
+        full_page_text = soup.get_text("\n", strip=True)
+        for line in full_page_text.splitlines():
+            clean_ln = line.strip()
+            if not clean_ln or len(clean_ln) > 200:
+                continue
+            if re.search(
+                r"\b(Model Name|Model ID|Model Number|Display Size|Display Technology|Resolution|Operating System|RAM|Internal Storage|Color|Colour)\b",
+                clean_ln,
+                re.I,
+            ):
+                specs_text_parts.append(clean_ln)
+
+        # Also extract relevant spec lines anywhere in markdown (Specs are often >2000 chars deep!)
+        if markdown:
+            for mline in markdown.splitlines():
+                clean_ml = mline.strip()
+                if 3 < len(clean_ml) < 220 and re.search(
+                    r"(Model Name|Model ID|Model Number|Display Size|Screen Size|RAM|Internal Storage|Colour|Color|VW\d|QLED|Android)",
+                    clean_ml,
+                    re.I,
+                ):
+                    specs_text_parts.append(clean_ml)
 
         if not image_url:
             og_img = soup.find("meta", property="og:image")
@@ -198,9 +222,12 @@ def parse_candidate_page(
     if brand and title.lower() == brand.lower() and hit.title and len(hit.title) > len(title):
         title = hit.title.strip()
 
+    # Deduplicate spec parts preserving order so important specs sit near the top of raw_text
+    dedup_specs = list(dict.fromkeys(specs_text_parts))
     combined_text = "\n".join(
-        [title, hit.snippet, " | ".join(specs_text_parts[:30]), markdown[:2000] if markdown else ""]
+        [title, hit.snippet, " | ".join(dedup_specs[:50]), markdown[:2000] if markdown else ""]
     )
+    full_search_text = f"{combined_text}\n{markdown or ''}"
 
     ram_gb, storage_gb = parse_ram_storage(combined_text)
     screen_size = parse_screen_size_inches(combined_text)
@@ -217,7 +244,11 @@ def parse_candidate_page(
         colour = extract_colour_from_text(title)
 
     if not model_code:
-        mc_m = re.search(r"(?:Model Number|Model Name|Style Code)\s*[:|\-]\s*([A-Z0-9][A-Z0-9\-/]{3,24})", combined_text, re.I)
+        mc_m = re.search(
+            r"(?:Model Number|Model Name|Model ID|Style Code)\s*[:|\-\t]+\s*([A-Z0-9][A-Z0-9\-/]{3,24})",
+            full_search_text,
+            re.I,
+        )
         if mc_m:
             model_code = mc_m.group(1).strip()
 
@@ -236,7 +267,7 @@ def parse_candidate_page(
         image_url=image_url,
         availability=availability,
         availability_signals=signals,
-        raw_text=combined_text[:3000],
+        raw_text=combined_text[:3500],
         fetch_provider=provider,
         fetch_error=error,
     )
@@ -258,7 +289,10 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
 
     if cand.brand and source.brand and not brands_match(source.brand, cand.brand, source.brand_aliases):
         norm_src = normalize_brand(source.brand)
-        if norm_src and norm_src not in cand.title.lower():
+        norm_cand = normalize_brand(cand.brand)
+        # Also check if candidate brand appears in source title (e.g. "Visio World VW ...")
+        cand_in_source_title = bool(norm_cand and re.search(rf"\b{re.escape(norm_cand)}\b", source.title.lower()))
+        if not cand_in_source_title and not (norm_src and norm_src in cand.title.lower()):
             return MatchVerdict(
                 verdict="different_product",
                 confidence=0.95,
@@ -509,18 +543,23 @@ class ProductMatcherService:
         exclude_urls: Optional[set[str]] = None,
         exclude_accessories: bool = False,
     ) -> list[SearchHit]:
-        parts = [source.brand, source.model_name]
-        if source.category == Category.SMARTPHONES:
-            if source.storage_gb:
-                parts.append(f"{source.storage_gb} GB")
-            if source.colour:
+        # When an exact model code exists on TVs/electronics, search the store directly by model code first
+        if source.model_code and len(source.model_code) >= 5 and source.category == Category.TELEVISIONS:
+            query_str = source.model_code
+        else:
+            parts = [source.brand, source.model_name]
+            if source.category == Category.SMARTPHONES:
+                if source.storage_gb:
+                    parts.append(f"{source.storage_gb} GB")
+                if source.colour:
+                    parts.append(source.colour)
+            elif source.category == Category.TELEVISIONS and source.screen_size_inches:
+                parts.append(f"{int(source.screen_size_inches)} inch")
+            elif source.colour:
                 parts.append(source.colour)
-        elif source.category == Category.TELEVISIONS and source.screen_size_inches:
-            parts.append(f"{int(source.screen_size_inches)} inch")
-        elif source.colour:
-            parts.append(source.colour)
+            query_str = " ".join(p for p in parts if p)
 
-        search_url = build_store_search_url(platform, " ".join(p for p in parts if p))
+        search_url = build_store_search_url(platform, query_str)
         res = await self.fetcher.fetch(search_url, prefer_js=(platform != Platform.FLIPKART))
         if not res.ok:
             return []
@@ -618,7 +657,7 @@ Model Code: {cand.model_code}
 RAM/Storage: {cand.ram_gb}GB / {cand.storage_gb}GB
 Screen Size: {cand.screen_size_inches}"
 Colour: {cand.colour}
-Excerpt: {cand.raw_text[:700]}"""
+Excerpt: {cand.raw_text[:1800]}"""
             )
 
         prompt = f"""Compare the Amazon source product against each candidate listing.

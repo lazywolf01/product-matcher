@@ -222,6 +222,8 @@ def _build_default_queries(product: CanonicalProduct) -> dict[str, list[str]]:
         elif product.category == Category.TELEVISIONS:
             inch = f"{int(product.screen_size_inches)} inch" if product.screen_size_inches else ""
             if product.model_code and len(product.model_code) >= 5:
+                # Query clean model code first (without noisy storefront brand names like "Visio World")
+                q_list.append(f'site:{domain} "{product.model_code}"')
                 q_list.append(f'site:{domain} {product.brand} "{product.model_code}" TV')
             q_list.append(f"site:{domain} {product.brand} {product.model_name} {inch} TV".strip())
         else:
@@ -309,8 +311,8 @@ Extra text:
 Return a JSON object with these exact keys:
 - "category": one of "smartphones", "televisions", "sneakers", "apparel", "unsupported"
   (use "apparel" ONLY for T-shirts, polos, or jerseys)
-- "brand": clean canonical brand name (e.g., "Apple", "Samsung", "Nike", "U.S. Polo Assn.")
-- "brand_aliases": list of alternative names/sub-brands if any (e.g., ["USPA"])
+- "brand": clean canonical brand name (e.g., "Apple", "Samsung", "Nike", "U.S. Polo Assn.", "VW")
+- "brand_aliases": list of alternative names/abbreviations seen on the listing (e.g., ["USPA"] or ["Visio World", "VW"])
 - "model_name": clean product/model name WITHOUT brand, RAM/storage, colour, or marketing filler
 - "model_code": exact manufacturer model/part/style code if present (e.g., "SM-S921B", "55NU870BPLA", "CW2288-111"), else null
 - "ram_gb": integer RAM in GB for smartphones (else null)

@@ -56,6 +56,14 @@ BRAND_ALIASES: dict[str, str] = {
     "toshiba": "toshiba",
     "haier": "haier",
     "panasonic": "panasonic",
+    "visio world": "vw",
+    "vw": "vw",
+    "blaupunkt": "blaupunkt",
+    "thomson": "thomson",
+    "kodak": "kodak",
+    "acer": "acer",
+    "bpl": "bpl",
+    "sansui": "sansui",
 }
 
 COLOUR_FAMILIES: dict[str, str] = {
@@ -143,8 +151,13 @@ def brands_match(b1: str, b2: str, aliases1: Optional[list[str]] = None) -> bool
         return True
     if aliases1:
         norm_aliases = {normalize_brand(a) for a in aliases1 if a}
-        if n2 in norm_aliases:
+        if n2 in norm_aliases or any(n2 in a or a in n2 for a in norm_aliases if len(a) >= 2):
             return True
+    # Acronym check (e.g., "visio world" <-> "vw")
+    initials1 = "".join(w[0] for w in n1.split() if w)
+    initials2 = "".join(w[0] for w in n2.split() if w)
+    if (len(initials1) >= 2 and initials1 == n2) or (len(initials2) >= 2 and initials2 == n1):
+        return True
     # Redmi <-> Xiaomi are frequently listed interchangeably on Indian marketplaces
     if {n1, n2} <= {"xiaomi", "redmi"}:
         return True

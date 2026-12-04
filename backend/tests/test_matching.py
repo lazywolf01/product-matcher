@@ -290,3 +290,30 @@ def test_flipkart_sibling_variant_oos_does_not_override_buy_now_and_iphone_queri
     assert any("512" in q for q in queries["croma"])
 
 
+def test_visio_world_vw_brand_alias_and_deep_flipkart_specs():
+    assert brands_match("Visio World", "VW") is True
+
+    vw_tv = CanonicalProduct(
+        asin="B0GX52LD7V",
+        source_url="https://www.amazon.in/dp/B0GX52LD7V",
+        title="Visio World VW 109 cm (43 Inches) SmartChoice Spectra Series Full HD Smart QLED Android TV VW43AQ3",
+        category=Category.TELEVISIONS,
+        brand="Visio World",
+        model_name="SmartChoice Spectra Series Full HD Smart QLED Android TV",
+        model_code="VW43AQ3",
+        screen_size_inches=43.0,
+    )
+    deep_markdown = ("Some long Flipkart promo text. " * 120) + "\nSpecifications\nModel Name: VW43AQ3\nDisplay Size: 109 cm (43 inch)\n"
+    cand = parse_candidate_page(
+        Platform.FLIPKART,
+        SearchHit(url="https://www.flipkart.com/vw-109-cm-43-inch-qled/p/itmf523c32314fae?pid=TVS1", title="VW 109 cm (43 inch) QLED TV"),
+        html="<html><body><h1>VW 109 cm (43 inch) QLED Full HD Smart Android TV 2026 Edition</h1><button>Buy now at ₹16,798</button></body></html>",
+        markdown=deep_markdown,
+        provider="firecrawl",
+    )
+    assert cand.model_code == "VW43AQ3"
+    assert "VW43AQ3" in cand.raw_text
+    assert apply_hard_guardrails(vw_tv, cand) is None
+
+
+
