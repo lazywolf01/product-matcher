@@ -177,11 +177,15 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
 
 
 # Serve built React SPA when present (single-URL production deployment)
-FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend_dist"
-if not FRONTEND_DIST.exists():
-    FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+_BASE_DIR = Path(__file__).resolve().parents[1]
+_CANDIDATE_DISTS = [
+    _BASE_DIR / "frontend_dist",
+    _BASE_DIR.parent / "frontend" / "dist",
+    Path.cwd() / "frontend_dist",
+]
+FRONTEND_DIST = next((p for p in _CANDIDATE_DISTS if p.exists()), None)
 
-if FRONTEND_DIST.exists():
+if FRONTEND_DIST is not None:
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
