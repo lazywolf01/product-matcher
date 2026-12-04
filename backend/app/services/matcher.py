@@ -28,7 +28,12 @@ from app.services.normalizer import (
     parse_screen_size_inches,
     screen_sizes_match,
 )
-from app.services.search import SearchHit, SerperSearchClient
+from app.services.search import (
+    SearchHit,
+    SerperSearchClient,
+    build_store_search_url,
+    extract_product_links_from_search_html,
+)
 
 
 PLATFORM_DISPLAY_NAMES = {
@@ -407,6 +412,10 @@ class ProductMatcherService:
             exclude_accessories=exclude_acc,
         )
         if not hits:
+            # Fallback to direct store search page if Google/Serper returned 0 links
+            hits = await self._direct_store_search(source, platform, exclude_accessories=exclude_acc)
+
+        if not hits:
             warning = None
             if not self.search.is_configured:
                 warning = "SERPER_API_KEY not configured; fallback search returned 0 results."
@@ -420,50 +429,26 @@ class ProductMatcherService:
                 warning=warning,
             )
 
-        sem = asyncio.Semaphore(3)
-        prefer_js = platform == Platform.MYNTRA
+        candidates, providers_used, exact_matches, rejected_notes = await self._evaluate_hits(
+            source, platform, hits
+        )
 
-        async def _load(hit: SearchHit) -> CandidatePage:
-            async with sem:
-                res = await self.fetcher.fetch(hit.url, prefer_js=prefer_js)
-                return parse_candidate_page(
-                    platform=platform,
-                    hit=hit,
-                    html=res.html,
-                    markdown=res.markdown,
-                    provider=res.provider,
-                    error=res.error if not res.ok else None,
-                )
-
-        candidates = await asyncio.gather(*[_load(h) for h in hits])
-        providers_used = sorted({c.fetch_provider for c in candidates if c.fetch_provider != "none"})
-
-        surviving: list[tuple[int, CandidatePage]] = []
-        rejected_notes: list[str] = []
-        for idx, cand in enumerate(candidates):
-            hard_reject = apply_hard_guardrails(source, cand)
-            if hard_reject is not None:
-                if hard_reject.verdict == "wrong_variant" and hard_reject.reason:
-                    rejected_notes.append(hard_reject.reason)
-            else:
-                surviving.append((idx, cand))
-
-        verdicts: dict[int, MatchVerdict] = {}
-        if surviving:
-            verdicts = await self._verify_batch_with_llm(source, surviving)
-            for idx, cand in surviving:
-                if idx not in verdicts:
-                    verdicts[idx] = _heuristic_verdict(source, cand)
-
-        exact_matches: list[tuple[CandidatePage, MatchVerdict]] = []
-        for idx, cand in surviving:
-            v = verdicts.get(idx)
-            if not v:
-                continue
-            if v.verdict == "exact_match":
-                exact_matches.append((cand, v))
-            elif v.verdict == "wrong_variant" and v.reason:
-                rejected_notes.append(v.reason)
+        # If Serper only found wrong variants (e.g., 256GB instead of 512GB),
+        # try 1 direct store search on Flipkart/Croma/Myntra before concluding Not listed.
+        if not exact_matches:
+            seen = {h.url for h in hits}
+            extra_hits = await self._direct_store_search(
+                source,
+                platform,
+                exclude_urls=seen,
+                exclude_accessories=exclude_acc,
+            )
+            if extra_hits:
+                c2, p2, m2, r2 = await self._evaluate_hits(source, platform, extra_hits)
+                candidates.extend(c2)
+                providers_used = sorted(set(providers_used) | set(p2))
+                exact_matches.extend(m2)
+                rejected_notes.extend(r2)
 
         if not exact_matches:
             blocked_count = sum(1 for c in candidates if c.fetch_error)
@@ -515,6 +500,90 @@ class ProductMatcherService:
             providers_used=providers_used,
             warning=warning,
         )
+
+    async def _direct_store_search(
+        self,
+        source: CanonicalProduct,
+        platform: Platform,
+        *,
+        exclude_urls: Optional[set[str]] = None,
+        exclude_accessories: bool = False,
+    ) -> list[SearchHit]:
+        parts = [source.brand, source.model_name]
+        if source.category == Category.SMARTPHONES:
+            if source.storage_gb:
+                parts.append(f"{source.storage_gb} GB")
+            if source.colour:
+                parts.append(source.colour)
+        elif source.category == Category.TELEVISIONS and source.screen_size_inches:
+            parts.append(f"{int(source.screen_size_inches)} inch")
+        elif source.colour:
+            parts.append(source.colour)
+
+        search_url = build_store_search_url(platform, " ".join(p for p in parts if p))
+        res = await self.fetcher.fetch(search_url, prefer_js=(platform != Platform.FLIPKART))
+        if not res.ok:
+            return []
+        return extract_product_links_from_search_html(
+            platform,
+            res.html,
+            exclude_urls=exclude_urls,
+            exclude_accessories=exclude_accessories,
+            limit=3,
+        )
+
+    async def _evaluate_hits(
+        self,
+        source: CanonicalProduct,
+        platform: Platform,
+        hits: list[SearchHit],
+    ) -> tuple[list[CandidatePage], list[str], list[tuple[CandidatePage, MatchVerdict]], list[str]]:
+        sem = asyncio.Semaphore(3)
+        prefer_js = platform == Platform.MYNTRA
+
+        async def _load(hit: SearchHit) -> CandidatePage:
+            async with sem:
+                res = await self.fetcher.fetch(hit.url, prefer_js=prefer_js)
+                return parse_candidate_page(
+                    platform=platform,
+                    hit=hit,
+                    html=res.html,
+                    markdown=res.markdown,
+                    provider=res.provider,
+                    error=res.error if not res.ok else None,
+                )
+
+        candidates = list(await asyncio.gather(*[_load(h) for h in hits]))
+        providers_used = sorted({c.fetch_provider for c in candidates if c.fetch_provider != "none"})
+
+        surviving: list[tuple[int, CandidatePage]] = []
+        rejected_notes: list[str] = []
+        for idx, cand in enumerate(candidates):
+            hard_reject = apply_hard_guardrails(source, cand)
+            if hard_reject is not None:
+                if hard_reject.verdict == "wrong_variant" and hard_reject.reason:
+                    rejected_notes.append(hard_reject.reason)
+            else:
+                surviving.append((idx, cand))
+
+        verdicts: dict[int, MatchVerdict] = {}
+        if surviving:
+            verdicts = await self._verify_batch_with_llm(source, surviving)
+            for idx, cand in surviving:
+                if idx not in verdicts:
+                    verdicts[idx] = _heuristic_verdict(source, cand)
+
+        exact_matches: list[tuple[CandidatePage, MatchVerdict]] = []
+        for idx, cand in surviving:
+            v = verdicts.get(idx)
+            if not v:
+                continue
+            if v.verdict == "exact_match":
+                exact_matches.append((cand, v))
+            elif v.verdict == "wrong_variant" and v.reason:
+                rejected_notes.append(v.reason)
+
+        return candidates, providers_used, exact_matches, rejected_notes
 
     async def _verify_batch_with_llm(
         self,

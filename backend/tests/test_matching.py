@@ -259,3 +259,34 @@ def test_amazon_title_priority_tv_5ghz_and_accessory_rejection():
     assert verdict is not None
     assert verdict.verdict == "different_product"
 
+
+def test_flipkart_sibling_variant_oos_does_not_override_buy_now_and_iphone_queries():
+    from app.services.amazon import _build_default_queries
+
+    flipkart_html = """
+    <html><body>
+      <h1>Apple iPhone 17 Pro (Deep Blue, 512 GB)</h1>
+      <a href="/apple-iphone-17-pro-1-tb/p/itm1">1 TB Out of stock</a>
+      <button>Buy now at ₹1,48,900</button>
+    </body></html>
+    """
+    status, _ = detect_stock_from_page(flipkart_html)
+    assert status == StockStatus.IN_STOCK
+
+    iphone = CanonicalProduct(
+        asin="B0FQF5DG3P",
+        source_url="https://www.amazon.in/dp/B0FQF5DG3P",
+        title="Apple iPhone 17 Pro 512 GB Deep Blue",
+        category=Category.SMARTPHONES,
+        brand="Apple",
+        model_name="iPhone 17 Pro",
+        model_code="MG8N4HN/A",
+        ram_gb=None,
+        storage_gb=512,
+        colour="Deep Blue",
+    )
+    queries = _build_default_queries(iphone)
+    assert any("512" in q for q in queries["flipkart"])
+    assert any("512" in q for q in queries["croma"])
+
+

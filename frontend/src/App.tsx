@@ -173,6 +173,7 @@ function StatusCard({ result }: { result: PlatformResult }) {
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-amber-200/70 pt-4">
           <span className="text-xs text-amber-900/75">
             {result.candidates_checked} checked · {Math.round(result.confidence * 100)}% confidence
+            {result.providers_used.length > 0 && ` · via ${result.providers_used.join(', ')}`}
           </span>
           {result.product_url && (
             <a
@@ -504,11 +505,16 @@ export default function App() {
                       Code: <strong>{displayedSource.model_code}</strong>
                     </span>
                   )}
-                  {displayedSource.ram_gb && displayedSource.storage_gb && (
+                  {displayedSource.ram_gb || displayedSource.storage_gb ? (
                     <span className="rounded-lg bg-[#f3e8ee] px-2.5 py-1 font-semibold text-[#5b2342]">
-                      {displayedSource.ram_gb} GB RAM / {displayedSource.storage_gb} GB
+                      {[
+                        displayedSource.ram_gb ? `${displayedSource.ram_gb} GB RAM` : null,
+                        displayedSource.storage_gb ? `${displayedSource.storage_gb} GB Storage` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' / ')}
                     </span>
-                  )}
+                  ) : null}
                   {displayedSource.screen_size_inches && (
                     <span className="rounded-lg bg-[#f3e8ee] px-2.5 py-1 font-semibold text-[#5b2342]">
                       Screen: {displayedSource.screen_size_inches}"

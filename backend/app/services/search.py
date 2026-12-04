@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 import re
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from typing import Optional
+from urllib.parse import parse_qs, quote_plus, urlencode, urljoin, urlparse, urlunparse
+from bs4 import BeautifulSoup
 import httpx
 
 from app.config import Settings
@@ -16,6 +18,17 @@ class SearchHit:
 
 
 FLIPKART_KEEP_PARAMS = {"pid", "lid"}
+ACCESSORY_SLUGS = (
+    "back-cover",
+    "phone-case",
+    "mobile-cover",
+    "flip-cover",
+    "tempered-glass",
+    "screen-guard",
+    "screen-protector",
+    "wall-mount",
+    "remote-control",
+)
 
 
 def canonicalize_platform_url(platform: Platform, raw_url: str) -> str:
@@ -55,6 +68,48 @@ def is_valid_product_url(platform: Platform, url: str) -> bool:
         return bool(re.search(r"/\d+/buy/?$", path))
 
     return False
+
+
+def extract_product_links_from_search_html(
+    platform: Platform,
+    html: str,
+    *,
+    exclude_urls: Optional[set[str]] = None,
+    exclude_accessories: bool = False,
+    limit: int = 3,
+) -> list[SearchHit]:
+    """Extract candidate product URLs directly from a store's own search results HTML."""
+    if not html:
+        return []
+    base = f"https://www.{platform.value}.com"
+    soup = BeautifulSoup(html, "lxml")
+    seen = set(exclude_urls or ())
+    hits: list[SearchHit] = []
+    for a in soup.find_all("a", href=True):
+        full_url = urljoin(base, a["href"])
+        if not is_valid_product_url(platform, full_url):
+            continue
+        if exclude_accessories and any(slug in full_url.lower() for slug in ACCESSORY_SLUGS):
+            continue
+        canon = canonicalize_platform_url(platform, full_url)
+        if canon in seen:
+            continue
+        seen.add(canon)
+        title = a.get_text(" ", strip=True)[:180]
+        hits.append(SearchHit(url=canon, title=title, snippet="Direct store search", position=len(hits) + 1))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def build_store_search_url(platform: Platform, query_text: str) -> str:
+    encoded = quote_plus(query_text.strip())
+    if platform == Platform.FLIPKART:
+        return f"https://www.flipkart.com/search?q={encoded}"
+    if platform == Platform.CROMA:
+        return f"https://www.croma.com/searchB?q={encoded}%3Arelevance&text={encoded}"
+    slug = re.sub(r"[^a-z0-9]+", "-", query_text.lower()).strip("-")
+    return f"https://www.myntra.com/{slug}"
 
 
 class SerperSearchClient:
@@ -106,24 +161,13 @@ class SerperSearchClient:
     ) -> list[SearchHit]:
         seen_urls: set[str] = set()
         candidates: list[SearchHit] = []
-        accessory_slugs = (
-            "back-cover",
-            "phone-case",
-            "mobile-cover",
-            "flip-cover",
-            "tempered-glass",
-            "screen-guard",
-            "screen-protector",
-            "wall-mount",
-            "remote-control",
-        )
 
         for q in queries:
             raw_hits = await self.search_raw(q, num=8)
             for hit in raw_hits:
                 if not is_valid_product_url(platform, hit.url):
                     continue
-                if exclude_accessories and any(slug in hit.url.lower() for slug in accessory_slugs):
+                if exclude_accessories and any(slug in hit.url.lower() for slug in ACCESSORY_SLUGS):
                     continue
                 canon = canonicalize_platform_url(platform, hit.url)
                 if canon in seen_urls:
@@ -144,8 +188,6 @@ class SerperSearchClient:
     async def _duckduckgo_fallback(self, query: str, num: int = 6) -> list[SearchHit]:
         """Zero-key fallback search via DuckDuckGo HTML endpoint for local dev."""
         try:
-            from bs4 import BeautifulSoup
-
             async with httpx.AsyncClient(
                 timeout=12.0,
                 follow_redirects=True,

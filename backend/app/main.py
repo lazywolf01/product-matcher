@@ -72,7 +72,7 @@ async def _run_match_pipeline(url: str, bypass_cache: bool) -> MatchResponse:
     if not is_amazon_url(clean_url):
         raise HTTPException(status_code=400, detail="Please enter a valid Amazon product URL (amazon.in or amzn.in).")
 
-    cache_key = f"match:v2:{clean_url}"
+    cache_key = f"match:v3:{clean_url}"
     if not bypass_cache:
         cached = cache.get(cache_key)
         if cached:
@@ -104,7 +104,8 @@ async def _run_match_pipeline(url: str, bypass_cache: bool) -> MatchResponse:
         elapsed_ms=int((time.perf_counter() - t0) * 1000),
         warnings=warnings,
     )
-    cache.set(cache_key, response.model_dump(mode="json"))
+    if not warnings:
+        cache.set(cache_key, response.model_dump(mode="json"))
     return response
 
 
@@ -122,7 +123,7 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
             yield _sse("error", {"detail": "Please enter a valid Amazon product URL (amazon.in or amzn.in)."})
             return
 
-        cache_key = f"match:v2:{clean_url}"
+        cache_key = f"match:v3:{clean_url}"
         if not req.bypass_cache:
             cached = cache.get(cache_key)
             if cached:
@@ -174,7 +175,8 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             warnings=warnings,
         )
-        cache.set(cache_key, response.model_dump(mode="json"))
+        if not warnings:
+            cache.set(cache_key, response.model_dump(mode="json"))
         yield _sse("result", response.model_dump(mode="json"))
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

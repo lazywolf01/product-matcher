@@ -340,35 +340,45 @@ def detect_stock_from_page(
         "add to cart",
         "add to bag",
         "buy now",
+        "buy with emi",
         "go to cart",
         "add to basket",
     )
 
-    # Check CTA buttons / prominent availability banners first when HTML is present
+    # Check CTA buttons / prominent availability banners first when HTML is present.
+    # Important: check buyable CTAs ("Buy now", "Add to cart") BEFORE "out of stock",
+    # because variant selector tiles (e.g. a sibling "1 TB Out of stock" tile on Flipkart)
+    # sit inside <a>/<button> tags on the same page as an active "Buy now" button!
     if soup:
-        button_texts = " | ".join(
-            b.get_text(" ", strip=True).lower()
-            for b in soup.find_all(["button", "a", "input"])
-            if b.get_text(strip=True)
-        )
-        for phrase in ("notify me", "sold out", "out of stock", "currently unavailable"):
-            if phrase in button_texts:
-                signals.append(f"cta:{phrase}")
-                return StockStatus.OUT_OF_STOCK, signals
+        non_variant_buttons: list[str] = []
+        for b in soup.find_all(["button", "a", "input"]):
+            txt = b.get_text(" ", strip=True).lower()
+            if not txt:
+                continue
+            # Skip sibling variant selector pills like "1 TB Out of stock" or "Red Out of stock"
+            if "out of stock" in txt and re.search(r"\b(\d+\s*(?:gb|tb)|uk\s*\d+)\b", txt):
+                continue
+            non_variant_buttons.append(txt)
+
+        button_texts = " | ".join(non_variant_buttons)
         for phrase in in_stock_phrases:
             if phrase in button_texts:
                 signals.append(f"cta:{phrase}")
                 return StockStatus.IN_STOCK, signals
-
-    for phrase in oos_phrases:
-        if phrase in text_combined[:12000]:
-            signals.append(f"text:{phrase}")
-            return StockStatus.OUT_OF_STOCK, signals
+        for phrase in ("notify me", "sold out", "currently unavailable", "out of stock"):
+            if phrase in button_texts:
+                signals.append(f"cta:{phrase}")
+                return StockStatus.OUT_OF_STOCK, signals
 
     for phrase in in_stock_phrases:
         if phrase in text_combined[:12000]:
             signals.append(f"text:{phrase}")
             return StockStatus.IN_STOCK, signals
+
+    for phrase in oos_phrases:
+        if phrase in text_combined[:12000]:
+            signals.append(f"text:{phrase}")
+            return StockStatus.OUT_OF_STOCK, signals
 
     return None, signals
 

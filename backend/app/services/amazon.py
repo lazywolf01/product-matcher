@@ -200,8 +200,23 @@ def _build_default_queries(product: CanonicalProduct) -> dict[str, list[str]]:
         q_list: list[str] = []
 
         if product.category == Category.SMARTPHONES:
-            attr = f"{product.ram_gb}GB {product.storage_gb}GB" if product.ram_gb and product.storage_gb else ""
-            q_list.append(f"site:{domain} {product.brand} {product.model_name} {attr}".strip())
+            # Handle storage-only phones (e.g. Apple iPhones don't publish RAM on Amazon)
+            storage_str = f"{product.storage_gb}GB" if product.storage_gb else ""
+            if product.ram_gb and product.storage_gb:
+                attr = f"{product.ram_gb}GB {product.storage_gb}GB"
+            elif product.storage_gb:
+                attr = f"{product.storage_gb} GB"
+            elif product.ram_gb:
+                attr = f"{product.ram_gb}GB"
+            else:
+                attr = ""
+
+            if attr and product.colour:
+                q_list.append(f"site:{domain} {product.brand} {product.model_name} {attr} {product.colour}".strip())
+            if attr:
+                q_list.append(f"site:{domain} {product.brand} {product.model_name} {attr}".strip())
+            if storage_str and attr != storage_str:
+                q_list.append(f"site:{domain} {product.brand} {product.model_name} {storage_str}".strip())
             if product.model_code and len(product.model_code) >= 5:
                 q_list.append(f'site:{domain} {product.brand} "{product.model_code}"')
         elif product.category == Category.TELEVISIONS:
@@ -262,7 +277,7 @@ class AmazonExtractor:
         for p_key, q_list in defaults.items():
             existing = canonical.search_queries.get(p_key) or []
             merged = existing + [q for q in q_list if q not in existing]
-            canonical.search_queries[p_key] = merged[:3]
+            canonical.search_queries[p_key] = merged[:4]
 
         return canonical
 
