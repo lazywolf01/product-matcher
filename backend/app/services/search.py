@@ -1,0 +1,160 @@
+from dataclasses import dataclass
+import re
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+import httpx
+
+from app.config import Settings
+from app.models.schemas import Platform
+
+
+@dataclass
+class SearchHit:
+    url: str
+    title: str
+    snippet: str = ""
+    position: int = 0
+
+
+FLIPKART_KEEP_PARAMS = {"pid", "lid"}
+
+
+def canonicalize_platform_url(platform: Platform, raw_url: str) -> str:
+    parsed = urlparse(raw_url)
+    if platform == Platform.FLIPKART:
+        qs = parse_qs(parsed.query)
+        kept = {k: v[0] for k, v in qs.items() if k in FLIPKART_KEEP_PARAMS and v}
+        new_query = urlencode(kept)
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", new_query, ""))
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+
+def is_valid_product_url(platform: Platform, url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+
+    if platform == Platform.FLIPKART:
+        if "flipkart.com" not in host:
+            return False
+        if any(bad in path for bad in ("/search", "/reviews/", "/q/", "/pr?", "/product-reviews/")):
+            return False
+        return "/p/" in path or "pid=" in parsed.query.lower()
+
+    if platform == Platform.CROMA:
+        if "croma.com" not in host:
+            return False
+        if any(bad in path for bad in ("/search", "/c/", "/unboxed/", "/lp-")):
+            return False
+        return bool(re.search(r"/p/\d+", path))
+
+    if platform == Platform.MYNTRA:
+        if "myntra.com" not in host:
+            return False
+        if any(bad in path for bad in ("/shop/", "/studio/", "/reviews/")):
+            return False
+        return bool(re.search(r"/\d+/buy/?$", path))
+
+    return False
+
+
+class SerperSearchClient:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.settings.serper_api_key)
+
+    async def search_raw(self, query: str, num: int = 8) -> list[SearchHit]:
+        if not self.settings.serper_api_key:
+            return await self._duckduckgo_fallback(query, num=num)
+
+        url = "https://google.serper.dev/search"
+        headers = {
+            "X-API-KEY": self.settings.serper_api_key,
+            "Content-Type": "application/json",
+        }
+        payload = {"q": query, "gl": "in", "hl": "en", "num": num}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code >= 400:
+                    return []
+                data = resp.json()
+                hits: list[SearchHit] = []
+                for idx, item in enumerate(data.get("organic") or [], start=1):
+                    link = item.get("link") or ""
+                    if link:
+                        hits.append(
+                            SearchHit(
+                                url=link,
+                                title=item.get("title") or "",
+                                snippet=item.get("snippet") or "",
+                                position=idx,
+                            )
+                        )
+                return hits
+        except Exception:
+            return []
+
+    async def search_platform(
+        self,
+        platform: Platform,
+        queries: list[str],
+        max_candidates: int = 4,
+    ) -> list[SearchHit]:
+        seen_urls: set[str] = set()
+        candidates: list[SearchHit] = []
+
+        for q in queries:
+            raw_hits = await self.search_raw(q, num=8)
+            for hit in raw_hits:
+                if not is_valid_product_url(platform, hit.url):
+                    continue
+                canon = canonicalize_platform_url(platform, hit.url)
+                if canon in seen_urls:
+                    continue
+                seen_urls.add(canon)
+                candidates.append(
+                    SearchHit(
+                        url=canon,
+                        title=hit.title,
+                        snippet=hit.snippet,
+                        position=len(candidates) + 1,
+                    )
+                )
+                if len(candidates) >= max_candidates:
+                    return candidates
+        return candidates
+
+    async def _duckduckgo_fallback(self, query: str, num: int = 6) -> list[SearchHit]:
+        """Zero-key fallback search via DuckDuckGo HTML endpoint for local dev."""
+        try:
+            from bs4 import BeautifulSoup
+
+            async with httpx.AsyncClient(
+                timeout=12.0,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            ) as client:
+                resp = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
+                if resp.status_code >= 400:
+                    return []
+                soup = BeautifulSoup(resp.text, "lxml")
+                hits: list[SearchHit] = []
+                for idx, a in enumerate(soup.select("a.result__a"), start=1):
+                    href = a.get("href") or ""
+                    if not href.startswith("http"):
+                        continue
+                    snippet_el = a.find_parent("div", class_="result")
+                    snippet = ""
+                    if snippet_el:
+                        s_el = snippet_el.select_one(".result__snippet")
+                        if s_el:
+                            snippet = s_el.get_text(" ", strip=True)
+                    hits.append(SearchHit(url=href, title=a.get_text(" ", strip=True), snippet=snippet, position=idx))
+                    if len(hits) >= num:
+                        break
+                return hits
+        except Exception:
+            return []

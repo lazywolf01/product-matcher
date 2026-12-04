@@ -1,0 +1,373 @@
+import json
+import re
+from typing import Any, Optional
+from bs4 import BeautifulSoup
+
+from app.models.schemas import StockStatus
+
+
+BRAND_ALIASES: dict[str, str] = {
+    "u.s. polo assn.": "us polo assn",
+    "u.s. polo assn": "us polo assn",
+    "us polo association": "us polo assn",
+    "uspa": "us polo assn",
+    "u s polo assn": "us polo assn",
+    "xiaomi": "xiaomi",
+    "redmi": "redmi",
+    "mi": "xiaomi",
+    "lg electronics": "lg",
+    "samsung electronics": "samsung",
+    "sony india": "sony",
+    "oneplus": "oneplus",
+    "one plus": "oneplus",
+    "adidas originals": "adidas",
+    "adidas sportswear": "adidas",
+    "nike": "nike",
+    "puma": "puma",
+    "new balance": "new balance",
+    "skechers": "skechers",
+    "asics": "asics",
+    "converse": "converse",
+    "reebok": "reebok",
+    "allen solly": "allen solly",
+    "peter england": "peter england",
+    "van heusen": "van heusen",
+    "louis philippe": "louis philippe",
+    "jack & jones": "jack and jones",
+    "jack and jones": "jack and jones",
+    "h&m": "hm",
+    "levis": "levis",
+    "levi's": "levis",
+    "tommy hilfiger": "tommy hilfiger",
+    "calvin klein": "calvin klein",
+    "realme": "realme",
+    "iqoo": "iqoo",
+    "vivo": "vivo",
+    "oppo": "oppo",
+    "motorola": "motorola",
+    "moto": "motorola",
+    "google": "google",
+    "apple": "apple",
+    "nothing": "nothing",
+    "cmf by nothing": "cmf by nothing",
+    "tcl": "tcl",
+    "hisense": "hisense",
+    "vu": "vu",
+    "toshiba": "toshiba",
+    "haier": "haier",
+    "panasonic": "panasonic",
+}
+
+COLOUR_FAMILIES: dict[str, str] = {
+    "black": "black",
+    "core black": "black",
+    "jet black": "black",
+    "obsidian": "black",
+    "onyx": "black",
+    "charcoal": "grey",
+    "graphite": "grey",
+    "slate": "grey",
+    "grey": "grey",
+    "gray": "grey",
+    "silver": "grey",
+    "white": "white",
+    "chalk": "white",
+    "ivory": "white",
+    "cream": "white",
+    "off white": "white",
+    "off-white": "white",
+    "sail": "white",
+    "beige": "beige",
+    "sand": "beige",
+    "khaki": "beige",
+    "tan": "brown",
+    "brown": "brown",
+    "coffee": "brown",
+    "navy": "blue",
+    "navy blue": "blue",
+    "midnight navy": "blue",
+    "midnight blue": "blue",
+    "royal blue": "blue",
+    "sky blue": "blue",
+    "cobalt": "blue",
+    "blue": "blue",
+    "teal": "blue",
+    "red": "red",
+    "crimson": "red",
+    "maroon": "red",
+    "burgundy": "red",
+    "wine": "red",
+    "scarlet": "red",
+    "green": "green",
+    "olive": "green",
+    "olive green": "green",
+    "forest green": "green",
+    "mint": "green",
+    "sage": "green",
+    "yellow": "yellow",
+    "mustard": "yellow",
+    "gold": "yellow",
+    "orange": "orange",
+    "coral": "orange",
+    "peach": "orange",
+    "pink": "pink",
+    "rose": "pink",
+    "magenta": "pink",
+    "purple": "purple",
+    "violet": "purple",
+    "lavender": "purple",
+    "multicolor": "multicolour",
+    "multicolour": "multicolour",
+    "multi": "multicolour",
+}
+
+STANDARD_TV_INCHES = (24, 32, 40, 42, 43, 48, 50, 55, 65, 75, 77, 83, 85, 98, 100)
+
+
+def normalize_brand(raw: str) -> str:
+    if not raw:
+        return ""
+    cleaned = re.sub(r"^(visit the|brand:\s*|by\s+)", "", raw.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+store$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[^\w\s&.+']", " ", cleaned).strip().lower()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return BRAND_ALIASES.get(cleaned, cleaned)
+
+
+def brands_match(b1: str, b2: str, aliases1: Optional[list[str]] = None) -> bool:
+    n1 = normalize_brand(b1)
+    n2 = normalize_brand(b2)
+    if not n1 or not n2:
+        return False
+    if n1 == n2 or n1 in n2 or n2 in n1:
+        return True
+    if aliases1:
+        norm_aliases = {normalize_brand(a) for a in aliases1 if a}
+        if n2 in norm_aliases:
+            return True
+    # Redmi <-> Xiaomi are frequently listed interchangeably on Indian marketplaces
+    if {n1, n2} <= {"xiaomi", "redmi"}:
+        return True
+    return False
+
+
+def parse_ram_storage(text: str) -> tuple[Optional[int], Optional[int]]:
+    """Extract (ram_gb, storage_gb) from product titles/specs."""
+    if not text:
+        return None, None
+    normalized = text.replace("\xa0", " ")
+
+    # Pattern 1: "8GB RAM, 128GB Storage" or "8 GB RAM | 128 GB ROM"
+    ram_match = re.search(r"(\d{1,2})\s*GB\s*(?:RAM|LPDDR\w*)", normalized, re.IGNORECASE)
+    storage_match = re.search(
+        r"(\d{2,4}\s*GB|\d\s*TB)\s*(?:ROM|Storage|Internal\s*Storage|Memory|SSD)?",
+        normalized,
+        re.IGNORECASE,
+    )
+
+    ram_gb = int(ram_match.group(1)) if ram_match else None
+    storage_gb: Optional[int] = None
+
+    # Pattern 2: Compact forms like "8/128GB", "8+128GB", "12GB+256GB", "(8GB, 128GB)"
+    pair_match = re.search(
+        r"(\d{1,2})\s*(?:GB)?\s*[/+,|]\s*(\d{2,4})\s*(GB|TB)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if pair_match:
+        r_val = int(pair_match.group(1))
+        s_val = int(pair_match.group(2))
+        unit = pair_match.group(3).upper()
+        if unit == "TB":
+            s_val *= 1024
+        if r_val in (2, 3, 4, 6, 8, 12, 16, 24) and s_val >= 32:
+            ram_gb = ram_gb or r_val
+            storage_gb = s_val
+
+    if storage_gb is None and storage_match:
+        # Avoid mistaking RAM match for storage match
+        for m in re.finditer(r"(\d{1,4})\s*(GB|TB)", normalized, re.IGNORECASE):
+            val = int(m.group(1))
+            unit = m.group(2).upper()
+            if unit == "TB":
+                val *= 1024
+            # Check context around match isn't explicitly RAM
+            after = normalized[m.end() : m.end() + 12].lower()
+            if "ram" in after:
+                continue
+            if val >= 32:
+                storage_gb = val
+                break
+
+    return ram_gb, storage_gb
+
+
+def parse_screen_size_inches(text: str) -> Optional[float]:
+    """Extract TV screen size in inches, converting cm -> inches when needed."""
+    if not text:
+        return None
+    normalized = text.replace("\xa0", " ")
+
+    # Prefer explicit inch measurement: "55 inch", "55-inch", '55"', "55 inches"
+    inch_match = re.search(
+        r'\b(\d{2,3}(?:\.\d)?)\s*(?:-\s*)?(?:inches\b|inch\b|")',
+        normalized,
+        re.IGNORECASE,
+    )
+    if inch_match:
+        val = float(inch_match.group(1))
+        if 19 <= val <= 120:
+            return round(val, 1)
+
+    # Convert cm: e.g., "139 cm" -> ~54.7 -> snaps to 55 if within 0.8"
+    cm_match = re.search(r"\b(\d{2,3}(?:\.\d)?)\s*cm\b", normalized, re.IGNORECASE)
+    if cm_match:
+        cm_val = float(cm_match.group(1))
+        inches_raw = cm_val / 2.54
+        if 19 <= inches_raw <= 120:
+            nearest_std = min(STANDARD_TV_INCHES, key=lambda s: abs(s - inches_raw))
+            if abs(nearest_std - inches_raw) <= 0.9:
+                return float(nearest_std)
+            return round(inches_raw, 1)
+
+    return None
+
+
+def screen_sizes_match(s1: Optional[float], s2: Optional[float], tolerance: float = 1.2) -> bool:
+    if s1 is None or s2 is None:
+        return False
+    return abs(s1 - s2) <= tolerance
+
+
+def normalize_colour(raw: Optional[str]) -> tuple[str, str]:
+    """Return (cleaned_colour, colour_family)."""
+    if not raw:
+        return "", ""
+    cleaned = re.sub(r"[^\w\s/-]", " ", raw.lower()).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if cleaned in COLOUR_FAMILIES:
+        return cleaned, COLOUR_FAMILIES[cleaned]
+    for token, family in sorted(COLOUR_FAMILIES.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"\b{re.escape(token)}\b", cleaned):
+            return cleaned, family
+    return cleaned, cleaned
+
+
+def colours_compatible(c1: Optional[str], c2: Optional[str]) -> Optional[bool]:
+    """
+    Returns True if colour families clearly align, False if they clearly conflict,
+    or None if one is ambiguous/marketing name (let vision/LLM decide).
+    """
+    n1, f1 = normalize_colour(c1)
+    n2, f2 = normalize_colour(c2)
+    if not n1 or not n2:
+        return None
+    if n1 == n2 or n1 in n2 or n2 in n1:
+        return True
+    if f1 and f2 and f1 in COLOUR_FAMILIES.values() and f2 in COLOUR_FAMILIES.values():
+        return f1 == f2
+    return None
+
+
+def extract_json_ld_products(html: str) -> list[dict[str, Any]]:
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "lxml")
+    products: list[dict[str, Any]] = []
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if "@graph" in item and isinstance(item["@graph"], list):
+                items.extend([g for g in item["@graph"] if isinstance(g, dict)])
+                continue
+            t = str(item.get("@type", "")).lower()
+            if "product" in t:
+                products.append(item)
+    return products
+
+
+def detect_stock_from_page(
+    html: str,
+    markdown: str = "",
+    json_ld_items: Optional[list[dict[str, Any]]] = None,
+) -> tuple[Optional[StockStatus], list[str]]:
+    """Combine JSON-LD offer availability and visible page signals."""
+    signals: list[str] = []
+    items = json_ld_items if json_ld_items is not None else extract_json_ld_products(html)
+
+    for item in items:
+        offers = item.get("offers")
+        offer_list = offers if isinstance(offers, list) else ([offers] if isinstance(offers, dict) else [])
+        for offer in offer_list:
+            if not isinstance(offer, dict):
+                continue
+            avail = str(offer.get("availability", "")).lower()
+            if "outofstock" in avail or "soldout" in avail or "discontinued" in avail:
+                signals.append(f"jsonld:{avail}")
+                return StockStatus.OUT_OF_STOCK, signals
+            if "instock" in avail or "preorder" in avail:
+                signals.append(f"jsonld:{avail}")
+                return StockStatus.IN_STOCK, signals
+
+    soup = BeautifulSoup(html, "lxml") if html else None
+    text_source = ""
+    if soup:
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        text_source = soup.get_text(" ", strip=True)
+    text_combined = f"{text_source}\n{markdown}".lower()
+
+    oos_phrases = (
+        "currently unavailable",
+        "out of stock",
+        "sold out",
+        "notify me",
+        "currently out of stock",
+        "not available for purchase",
+        "this item is currently out of stock",
+        "coming soon",
+    )
+    in_stock_phrases = (
+        "add to cart",
+        "add to bag",
+        "buy now",
+        "go to cart",
+        "add to basket",
+    )
+
+    # Check CTA buttons / prominent availability banners first when HTML is present
+    if soup:
+        button_texts = " | ".join(
+            b.get_text(" ", strip=True).lower()
+            for b in soup.find_all(["button", "a", "input"])
+            if b.get_text(strip=True)
+        )
+        for phrase in ("notify me", "sold out", "out of stock", "currently unavailable"):
+            if phrase in button_texts:
+                signals.append(f"cta:{phrase}")
+                return StockStatus.OUT_OF_STOCK, signals
+        for phrase in in_stock_phrases:
+            if phrase in button_texts:
+                signals.append(f"cta:{phrase}")
+                return StockStatus.IN_STOCK, signals
+
+    for phrase in oos_phrases:
+        if phrase in text_combined[:12000]:
+            signals.append(f"text:{phrase}")
+            return StockStatus.OUT_OF_STOCK, signals
+
+    for phrase in in_stock_phrases:
+        if phrase in text_combined[:12000]:
+            signals.append(f"text:{phrase}")
+            return StockStatus.IN_STOCK, signals
+
+    return None, signals
