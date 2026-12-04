@@ -1,5 +1,6 @@
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,7 +13,7 @@ class Settings(BaseSettings):
 
     app_name: str = "Cross-Platform Product Matcher"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-2.5-flash-lite"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
 
@@ -25,6 +26,19 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 3600
     cache_db_path: str = "data/cache.db"
     request_timeout_seconds: float = 25.0
+
+    @field_validator(
+        "gemini_api_key",
+        "gemini_model",
+        "openai_api_key",
+        "serper_api_key",
+        "firecrawl_api_key",
+        "scraperapi_key",
+        mode="before",
+    )
+    @classmethod
+    def _strip_whitespace(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
 
 
 @lru_cache

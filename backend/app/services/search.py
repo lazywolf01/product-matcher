@@ -102,14 +102,28 @@ class SerperSearchClient:
         platform: Platform,
         queries: list[str],
         max_candidates: int = 4,
+        exclude_accessories: bool = False,
     ) -> list[SearchHit]:
         seen_urls: set[str] = set()
         candidates: list[SearchHit] = []
+        accessory_slugs = (
+            "back-cover",
+            "phone-case",
+            "mobile-cover",
+            "flip-cover",
+            "tempered-glass",
+            "screen-guard",
+            "screen-protector",
+            "wall-mount",
+            "remote-control",
+        )
 
         for q in queries:
             raw_hits = await self.search_raw(q, num=8)
             for hit in raw_hits:
                 if not is_valid_product_url(platform, hit.url):
+                    continue
+                if exclude_accessories and any(slug in hit.url.lower() for slug in accessory_slugs):
                     continue
                 canon = canonicalize_platform_url(platform, hit.url)
                 if canon in seen_urls:

@@ -36,19 +36,19 @@ const SAMPLE_LINKS = [
     label: 'Television',
     hint: 'Brand + Model + Screen Size',
     icon: Tv,
-    url: 'https://www.amazon.in/dp/B0D2Q5G8F6',
+    url: 'https://www.amazon.in/dp/B0GTZ8WM5W',
   },
   {
     label: 'Sneakers',
     hint: 'Brand + Model + Colour',
     icon: Footprints,
-    url: 'https://www.amazon.in/dp/B08N5WRWNW',
+    url: 'https://www.amazon.in/dp/B098F6B34N',
   },
   {
     label: 'T-shirt / Polo',
     hint: 'Brand + Model + Colour',
     icon: Shirt,
-    url: 'https://www.amazon.in/dp/B0B5L4Q8K7',
+    url: 'https://www.amazon.in/dp/B0C9J6P7DM',
   },
 ]
 

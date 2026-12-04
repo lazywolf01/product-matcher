@@ -121,7 +121,7 @@ def test_stock_detection_jsonld_and_myntra_myx():
     )
     assert cand.brand == "Nike"
     assert cand.colour == "White"
-    assert cand.price == "₹7495"
+    assert cand.price == "₹7,495"
     assert cand.availability == StockStatus.IN_STOCK
 
 
@@ -183,7 +183,12 @@ async def test_end_to_end_pipeline_mocked(monkeypatch):
             return FetchResult(url=url, final_url=url, status_code=200, html=croma_html, provider="mock")
         return FetchResult(url=url, final_url=url, status_code=404, blocked=True, provider="mock")
 
-    async def fake_search_platform(platform: Platform, queries: list[str], max_candidates: int = 4):
+    async def fake_search_platform(
+        platform: Platform,
+        queries: list[str],
+        max_candidates: int = 4,
+        exclude_accessories: bool = False,
+    ):
         if platform == Platform.FLIPKART:
             return [SearchHit(url="https://www.flipkart.com/oneplus-12r/p/itm1?pid=123", title="OnePlus 12R 128GB")]
         if platform == Platform.CROMA:
@@ -211,3 +216,46 @@ async def test_end_to_end_pipeline_mocked(monkeypatch):
         assert by_platform["flipkart"]["product_url"].startswith("https://www.flipkart.com/")
         # Croma only had 256GB, so 128GB must be classified as NOT_LISTED!
         assert by_platform["croma"]["status"] == "not_listed"
+
+
+def test_amazon_title_priority_tv_5ghz_and_accessory_rejection():
+    from app.services.amazon import _guess_category_heuristic, _parse_amazon_html
+
+    html_with_drawer = """
+    <html><body>
+      <h1>Add to your order</h1>
+      <span id="productTitle">LG 139 cms (55 inches) 4K Ultra HD Smart webOS LED TV 55NU870BPLA</span>
+      <div id="productOverview_feature_div">
+        <table>
+          <tr><td>Brand</td><td>LG</td></tr>
+          <tr><td>Screen Size</td><td>55 Inches</td></tr>
+        </table>
+      </div>
+    </body></html>
+    """
+    parsed = _parse_amazon_html(html_with_drawer, "", "https://www.amazon.in/dp/B0GTZ8WM5W")
+    assert parsed["title"].startswith("LG 139 cms (55 inches)")
+    assert "Add to your order" not in parsed["title"]
+
+    assert _guess_category_heuristic("LG 55 inch 4K Smart webOS LED TV with 5GHz Wi-Fi") == Category.TELEVISIONS
+
+    phone = CanonicalProduct(
+        asin="B0CHX1W1XY",
+        source_url="https://www.amazon.in/dp/B0CHX1W1XY",
+        title="Apple iPhone 15 (128 GB) - Black",
+        category=Category.SMARTPHONES,
+        brand="Apple",
+        model_name="iPhone 15",
+        model_code="MTP03HN/A",
+        storage_gb=128,
+    )
+    case_cand = CandidatePage(
+        platform=Platform.FLIPKART,
+        url="https://www.flipkart.com/orqenza-back-cover-apple-iphone-15-mtp03hn-a-hello-kitty/p/itm1",
+        title="ORQENZA Back Cover for Apple iPhone 15, MTP03HN/A Hello Kitty",
+        brand="ORQENZA",
+    )
+    verdict = apply_hard_guardrails(phone, case_cand)
+    assert verdict is not None
+    assert verdict.verdict == "different_product"
+

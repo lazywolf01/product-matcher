@@ -19,7 +19,10 @@ from app.services.normalizer import (
     brands_match,
     colours_compatible,
     detect_stock_from_page,
+    extract_colour_from_text,
+    extract_inr_price,
     extract_json_ld_products,
+    is_accessory_listing,
     normalize_brand,
     parse_ram_storage,
     parse_screen_size_inches,
@@ -49,17 +52,17 @@ def _extract_myntra_pdp_json(html: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _extract_croma_next_json(html: str) -> Optional[dict[str, Any]]:
-    if not html or "__NEXT_DATA__" not in html:
+def _format_inr(val: Any) -> Optional[str]:
+    if val is None or val == "":
         return None
-    soup = BeautifulSoup(html, "lxml")
-    script = soup.find("script", id="__NEXT_DATA__")
-    if not script or not script.string:
-        return None
+    s = str(val).strip()
+    if s.startswith("₹"):
+        return s
     try:
-        return json.loads(script.string)
+        num = int(float(s.replace(",", "")))
+        return f"₹{num:,}"
     except Exception:
-        return None
+        return f"₹{s}"
 
 
 def parse_candidate_page(
@@ -102,20 +105,30 @@ def parse_candidate_page(
         if not price:
             offers = item.get("offers")
             offer = offers[0] if isinstance(offers, list) and offers else offers
-            if isinstance(offer, dict) and offer.get("price"):
-                price = f"₹{offer['price']}"
+            if isinstance(offer, dict):
+                raw_p = offer.get("price") or offer.get("lowPrice")
+                if not raw_p and isinstance(offer.get("priceSpecification"), dict):
+                    raw_p = offer["priceSpecification"].get("price")
+                price = _format_inr(raw_p)
 
     # 2. Platform-specific structured extraction
     if platform == Platform.MYNTRA:
         pdp = _extract_myntra_pdp_json(html)
         if pdp:
-            title = pdp.get("name") or title
-            if isinstance(pdp.get("brand"), dict):
-                brand = pdp["brand"].get("name") or brand
+            pdp_brand = (pdp.get("brand") or {}).get("name") if isinstance(pdp.get("brand"), dict) else None
+            brand = pdp_brand or brand
+            analytics_title = (pdp.get("analytics") or {}).get("title") if isinstance(pdp.get("analytics"), dict) else None
+            pdp_name = pdp.get("name") or ""
+            # Myntra sometimes sets pdp.name to only brand or short label; prefer full name
+            best_myntra_title = analytics_title or pdp_name
+            if best_myntra_title and brand and best_myntra_title.strip().lower() == brand.strip().lower():
+                best_myntra_title = ""
+            if best_myntra_title:
+                title = best_myntra_title
             colour = pdp.get("baseColour") or colour
             p_price = (pdp.get("price") or {}).get("discounted") or (pdp.get("price") or {}).get("mrp")
             if p_price:
-                price = f"₹{p_price}"
+                price = _format_inr(p_price)
             media = ((pdp.get("media") or {}).get("albums") or [{}])[0].get("images") or []
             if media and not image_url:
                 image_url = media[0].get("src")
@@ -133,6 +146,15 @@ def parse_candidate_page(
                     specs_text_parts.append(str(d["description"]))
 
     if soup:
+        if platform == Platform.MYNTRA and (not title or (brand and title.strip().lower() == brand.strip().lower())):
+            pdp_t = soup.select_one("h1.pdp-title")
+            pdp_n = soup.select_one("h1.pdp-name")
+            combined_myntra = " ".join(
+                el.get_text(" ", strip=True) for el in (pdp_t, pdp_n) if el and el.get_text(strip=True)
+            ).strip()
+            if combined_myntra:
+                title = combined_myntra
+
         h1 = soup.find("h1")
         if h1 and not title:
             title = h1.get_text(" ", strip=True)
@@ -151,13 +173,26 @@ def parse_candidate_page(
                 image_url = og_img["content"]
 
         if not price:
-            for sel in ("div.Nx9bqj.CxhGGd", "span.amount", ".pdp-price strong", "[data-testid='price']"):
+            for sel in (
+                "div.Nx9bqj.CxhGGd",
+                "div.hZ3P6w.bnq822",
+                "span.amount",
+                "#pdp-product-price",
+                ".pdp-price strong",
+                "[data-testid='price']",
+            ):
                 el = soup.select_one(sel)
-                if el:
+                if el and "₹" in el.get_text():
                     price = el.get_text(" ", strip=True)
                     break
 
+    if not price:
+        price = extract_inr_price(html, markdown)
+
     title = (title or hit.title).strip()
+    if brand and title.lower() == brand.lower() and hit.title and len(hit.title) > len(title):
+        title = hit.title.strip()
+
     combined_text = "\n".join(
         [title, hit.snippet, " | ".join(specs_text_parts[:30]), markdown[:2000] if markdown else ""]
     )
@@ -168,11 +203,13 @@ def parse_candidate_page(
     if not brand and title:
         brand = title.split()[0]
 
-    # Look for colour in spec lines if missing
+    # Look for colour in spec lines, then title
     if not colour:
         col_m = re.search(r"(?:Color|Colour)\s*[:|\-]\s*([A-Za-z][A-Za-z\s/&'-]{1,35})", combined_text, re.I)
         if col_m:
             colour = col_m.group(1).strip()
+    if not colour:
+        colour = extract_colour_from_text(title)
 
     if not model_code:
         mc_m = re.search(r"(?:Model Number|Model Name|Style Code)\s*[:|\-]\s*([A-Z0-9][A-Z0-9\-/]{3,24})", combined_text, re.I)
@@ -205,8 +242,16 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     Returns a rejecting MatchVerdict immediately when a mandatory deterministic rule
     is clearly violated; returns None if candidate passes to semantic/AI verification.
     """
+    if source.category in (Category.SMARTPHONES, Category.TELEVISIONS):
+        if is_accessory_listing(cand.title, cand.url) and not is_accessory_listing(source.title, source.source_url):
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.98,
+                reason=f"Rejected accessory listing ({cand.title[:60]}).",
+                brand_match=False,
+            )
+
     if cand.brand and source.brand and not brands_match(source.brand, cand.brand, source.brand_aliases):
-        # Double-check if source brand appears in candidate title before rejecting
         norm_src = normalize_brand(source.brand)
         if norm_src and norm_src not in cand.title.lower():
             return MatchVerdict(
@@ -263,6 +308,19 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     return None
 
 
+def _check_required_attributes(source: CanonicalProduct, cand: CandidatePage) -> bool:
+    if source.category == Category.SMARTPHONES:
+        return (source.ram_gb == cand.ram_gb or source.ram_gb is None) and (
+            source.storage_gb == cand.storage_gb or source.storage_gb is None
+        )
+    if source.category == Category.TELEVISIONS:
+        return screen_sizes_match(source.screen_size_inches, cand.screen_size_inches) if source.screen_size_inches else True
+    if source.category in (Category.SNEAKERS, Category.APPAREL):
+        compat = colours_compatible(source.colour, cand.colour or cand.title)
+        return compat is not False
+    return True
+
+
 def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVerdict:
     """Deterministic fallback when no LLM API key is configured."""
     brand_ok = brands_match(source.brand, cand.brand or "", source.brand_aliases) or (
@@ -271,19 +329,29 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
     if not brand_ok:
         return MatchVerdict(verdict="different_product", confidence=0.8, reason="Brand does not match.")
 
-    # Model code exact match is strongest signal
+    attr_ok = _check_required_attributes(source, cand)
+
+    # Model code exact match is strong ONLY when brand & required category attributes also align
     if source.model_code and len(source.model_code) >= 5:
         if source.model_code.lower() in cand.raw_text.lower():
+            if attr_ok:
+                return MatchVerdict(
+                    verdict="exact_match",
+                    confidence=0.9,
+                    reason=f"Exact model code {source.model_code} and specs match.",
+                    brand_match=True,
+                    model_match=True,
+                    attribute_match=True,
+                )
             return MatchVerdict(
-                verdict="exact_match",
-                confidence=0.9,
-                reason=f"Exact model code {source.model_code} and specs match.",
+                verdict="wrong_variant",
+                confidence=0.85,
+                reason=f"Model code {source.model_code} matched, but variant attribute differs.",
                 brand_match=True,
                 model_match=True,
-                attribute_match=True,
+                attribute_match=False,
             )
 
-    # Token overlap on model_name
     stop = {"5g", "4g", "with", "for", "men", "women", "smart", "led", "tv", "the", "and"}
     model_tokens = [t for t in re.findall(r"[a-z0-9]+", source.model_name.lower()) if t not in stop and len(t) > 1]
     cand_lower = cand.raw_text.lower()
@@ -292,18 +360,6 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
 
     hits = sum(1 for t in model_tokens if t in cand_lower)
     ratio = hits / len(model_tokens)
-
-    # Check mandatory category attribute presence
-    attr_ok = True
-    if source.category == Category.SMARTPHONES:
-        attr_ok = (source.ram_gb == cand.ram_gb or source.ram_gb is None) and (
-            source.storage_gb == cand.storage_gb or source.storage_gb is None
-        )
-    elif source.category == Category.TELEVISIONS:
-        attr_ok = screen_sizes_match(source.screen_size_inches, cand.screen_size_inches) if source.screen_size_inches else True
-    elif source.category in (Category.SNEAKERS, Category.APPAREL):
-        compat = colours_compatible(source.colour, cand.colour or cand.title)
-        attr_ok = compat is not False
 
     if ratio >= 0.65 and attr_ok:
         return MatchVerdict(
@@ -343,7 +399,13 @@ class ProductMatcherService:
             f"site:{platform.value}.com {source.brand} {source.model_name}"
         ]
 
-        hits = await self.search.search_platform(platform, queries, max_candidates=4)
+        exclude_acc = source.category in (Category.SMARTPHONES, Category.TELEVISIONS)
+        hits = await self.search.search_platform(
+            platform,
+            queries,
+            max_candidates=4,
+            exclude_accessories=exclude_acc,
+        )
         if not hits:
             warning = None
             if not self.search.is_configured:
@@ -358,7 +420,6 @@ class ProductMatcherService:
                 warning=warning,
             )
 
-        # Fetch candidate pages concurrently with bounded concurrency
         sem = asyncio.Semaphore(3)
         prefer_js = platform == Platform.MYNTRA
 
@@ -377,7 +438,6 @@ class ProductMatcherService:
         candidates = await asyncio.gather(*[_load(h) for h in hits])
         providers_used = sorted({c.fetch_provider for c in candidates if c.fetch_provider != "none"})
 
-        # Apply deterministic guardrails first
         surviving: list[tuple[int, CandidatePage]] = []
         rejected_notes: list[str] = []
         for idx, cand in enumerate(candidates):
@@ -395,7 +455,6 @@ class ProductMatcherService:
                 if idx not in verdicts:
                     verdicts[idx] = _heuristic_verdict(source, cand)
 
-        # Collect exact matches (prefer IN_STOCK over OUT_OF_STOCK)
         exact_matches: list[tuple[CandidatePage, MatchVerdict]] = []
         for idx, cand in surviving:
             v = verdicts.get(idx)
@@ -430,7 +489,6 @@ class ProductMatcherService:
                 warning=warning,
             )
 
-        # Rank exact matches: IN_STOCK first, then highest confidence
         def _rank(pair: tuple[CandidatePage, MatchVerdict]) -> tuple[int, float]:
             cand, v = pair
             stock_score = 2 if cand.availability == StockStatus.IN_STOCK else (1 if cand.availability is None else 0)
@@ -520,11 +578,13 @@ Return JSON with key "verdicts" mapping string candidate index (e.g. "0") to:
   "model_match": true/false,
   "attribute_match": true/false
 }}
-Be strict: if the model matches but RAM, storage, screen size, or colour is different, mark "wrong_variant", NEVER "exact_match"."""
+Be strict:
+- Reject accessories (phone cases, covers, tempered glass, remotes, wall mounts) as "different_product".
+- If the model matches but RAM, storage, screen size, or colour is different, mark "wrong_variant", NEVER "exact_match"."""
 
         resp = await self.llm.generate_json(
             prompt,
-            system_instruction="You are a strict e-commerce product matching judge. Never accept a wrong variant.",
+            system_instruction="You are a strict e-commerce product matching judge. Never accept accessories or wrong variants.",
             image_urls=image_urls if use_images else None,
         )
         if not resp or not isinstance(resp.get("verdicts"), dict):

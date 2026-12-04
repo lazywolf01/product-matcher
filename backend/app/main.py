@@ -72,7 +72,7 @@ async def _run_match_pipeline(url: str, bypass_cache: bool) -> MatchResponse:
     if not is_amazon_url(clean_url):
         raise HTTPException(status_code=400, detail="Please enter a valid Amazon product URL (amazon.in or amzn.in).")
 
-    cache_key = f"match:v1:{clean_url}"
+    cache_key = f"match:v2:{clean_url}"
     if not bypass_cache:
         cached = cache.get(cache_key)
         if cached:
@@ -94,6 +94,8 @@ async def _run_match_pipeline(url: str, bypass_cache: bool) -> MatchResponse:
     platforms = CATEGORY_PLATFORMS[source.category]
     results = await asyncio.gather(*[matcher_service.match_platform(source, p) for p in platforms])
     warnings = [r.warning for r in results if r.warning]
+    if llm.last_error:
+        warnings.append(f"AI fallback active ({llm.last_error})")
 
     response = MatchResponse(
         source=source,
@@ -120,7 +122,7 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
             yield _sse("error", {"detail": "Please enter a valid Amazon product URL (amazon.in or amzn.in)."})
             return
 
-        cache_key = f"match:v1:{clean_url}"
+        cache_key = f"match:v2:{clean_url}"
         if not req.bypass_cache:
             cached = cache.get(cache_key)
             if cached:
@@ -163,6 +165,8 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
 
         results = await asyncio.gather(*[matcher_service.match_platform(source, p) for p in platforms])
         warnings = [r.warning for r in results if r.warning]
+        if llm.last_error:
+            warnings.append(f"AI fallback active ({llm.last_error})")
         response = MatchResponse(
             source=source,
             results=list(results),

@@ -371,3 +371,75 @@ def detect_stock_from_page(
             return StockStatus.IN_STOCK, signals
 
     return None, signals
+
+
+ACCESSORY_KEYWORDS = (
+    "back cover",
+    "phone cover",
+    "phone case",
+    "mobile cover",
+    "mobile case",
+    "flip cover",
+    "bumper case",
+    "silicone case",
+    "tempered glass",
+    "screen guard",
+    "screen protector",
+    "camera lens protector",
+    "wall mount",
+    "tv mount",
+    "tv stand",
+    "remote control",
+    "replacement remote",
+    "charging cable",
+    "data cable",
+    "adapter",
+    "compatible with",
+    "cover for ",
+    "case for ",
+    "pouch for ",
+)
+
+
+def is_accessory_listing(title: str, url: str = "") -> bool:
+    """Detect phone/TV accessories (cases, tempered glass, remotes, mounts) that hijack model-code searches."""
+    haystack = f"{title} {url.replace('-', ' ').replace('/', ' ')}".lower()
+    return any(kw in haystack for kw in ACCESSORY_KEYWORDS)
+
+
+def extract_inr_price(html: str, markdown: str = "") -> Optional[str]:
+    """Best-effort INR price extraction when CSS selectors fail or change."""
+    if markdown:
+        m = re.search(r"₹\s?([\d,]{3,9}(?:\.\d{1,2})?)", markdown[:3000])
+        if m:
+            return f"₹{m.group(1)}"
+    if html:
+        # Look for JSON price fields or meta tags first
+        for pat in (
+            r'"finalPrice"\s*:\s*\{"value"\s*:\s*(\d+(?:\.\d+)?)',
+            r'"sellingPrice"\s*:\s*(\d+(?:\.\d+)?)',
+            r'"price"\s*:\s*"?(\d{3,7}(?:\.\d+)?)"?',
+        ):
+            m = re.search(pat, html)
+            if m:
+                val = int(float(m.group(1)))
+                if 99 <= val <= 999999:
+                    return f"₹{val:,}"
+        soup = BeautifulSoup(html, "lxml")
+        text = soup.get_text(" ", strip=True)[:5000]
+        m = re.search(r"₹\s?([\d,]{3,9})", text)
+        if m:
+            return f"₹{m.group(1)}"
+    return None
+
+
+def extract_colour_from_text(text: str) -> Optional[str]:
+    """Scan title/text for known colour names (longest match first)."""
+    if not text:
+        return None
+    lower = text.lower()
+    for token in sorted(COLOUR_FAMILIES.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(token)}\b", lower):
+            return token.title()
+    return None
+

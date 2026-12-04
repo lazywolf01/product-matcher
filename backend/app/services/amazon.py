@@ -6,6 +6,7 @@ from app.models.schemas import CanonicalProduct, Category, CATEGORY_PLATFORMS
 from app.services.fetcher import HybridFetcher
 from app.services.llm import LLMClient
 from app.services.normalizer import (
+    extract_colour_from_text,
     extract_json_ld_products,
     normalize_brand,
     normalize_colour,
@@ -16,6 +17,13 @@ from app.services.search import SerperSearchClient
 
 
 ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+INVALID_AMAZON_TITLES = {
+    "add to your order",
+    "robot check",
+    "amazon.in",
+    "sign in",
+    "sorry! something went wrong!",
+}
 
 
 def extract_asin(url: str) -> str:
@@ -27,16 +35,24 @@ def is_amazon_url(url: str) -> bool:
     return bool(re.search(r"https?://(?:www\.|m\.)?(?:amazon\.[a-z.]+|amzn\.in|amzn\.to|a\.co)/", url, re.I))
 
 
+def _clean_amazon_title(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw or "").strip()
+    cleaned = re.sub(r"^Amazon\.in\s*:\s*Buy\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^Buy\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*[:|\-]\s*Amazon\.in.*$", "", cleaned, flags=re.IGNORECASE).strip()
+    if cleaned.lower() in INVALID_AMAZON_TITLES or len(cleaned) < 4:
+        return ""
+    return cleaned
+
+
 def _guess_category_heuristic(text: str) -> Category:
     lower = text.lower()
-    if any(k in lower for k in ("smartphone", "5g mobile", "mobile phone", "iphone", "galaxy s", "oneplus", "redmi", "ram", "snapdragon", "dimensity")) and (
-        "tv" not in lower or "smartphone" in lower or "iphone" in lower
-    ):
-        if any(k in lower for k in ("gb ram", "mah", "5g", "smartphone", "iphone", "pixel ", "oneplus ", "redmi ", "realme ", "iqoo ")):
-            return Category.SMARTPHONES
+    # Check TVs first so "5GHz Wi-Fi" in TV specs does not falsely match "5g" for smartphones
     if any(k in lower for k in ("smart tv", "led tv", "oled tv", "qled tv", "4k ultra hd", "television", "bravia", "webos", "tizen")):
         return Category.TELEVISIONS
-    if any(k in lower for k in ("sneaker", "running shoe", "walking shoe", "casual shoe", "trainer", "jordan", "air force", "dunk low", "ultraboost", "footwear")):
+    if re.search(r"\b(smartphone|mobile phone|iphone|galaxy s\d|oneplus \d|redmi note|gb ram|5g)\b", lower):
+        return Category.SMARTPHONES
+    if any(k in lower for k in ("sneaker", "running shoe", "walking shoe", "casual shoe", "basketball shoe", "trainer", "jordan", "air force", "dunk low", "court vision", "ultraboost", "footwear")):
         return Category.SNEAKERS
     if any(k in lower for k in ("t-shirt", "tshirt", "polo", "jersey", "crew neck", "round neck", "collar tee", "henley")):
         return Category.APPAREL
@@ -55,9 +71,27 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
     specs: dict[str, str] = {}
 
     if soup:
-        t_el = soup.select_one("#productTitle, h1#title, h1")
-        if t_el:
-            title = t_el.get_text(" ", strip=True)
+        # Strict priority order! Never use comma-joined CSS selectors with generic "h1",
+        # because Amazon drawers have <h1>Add to your order</h1> earlier in the DOM.
+        for sel in ("#productTitle", "span#productTitle", "#titleSection h1", "h1#title span", "h1#title"):
+            el = soup.select_one(sel)
+            if el:
+                cand_title = _clean_amazon_title(el.get_text(" ", strip=True))
+                if cand_title:
+                    title = cand_title
+                    break
+
+        if not title:
+            for meta_sel in ("meta[name='title']", "meta[property='og:title']"):
+                m_el = soup.select_one(meta_sel)
+                if m_el and m_el.get("content"):
+                    cand_title = _clean_amazon_title(m_el["content"])
+                    if cand_title:
+                        title = cand_title
+                        break
+
+        if not title and soup.title:
+            title = _clean_amazon_title(soup.title.get_text(" ", strip=True))
 
         b_el = soup.select_one("#bylineInfo, a#brand")
         if b_el:
@@ -76,7 +110,16 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
             if txt:
                 bullets.append(txt)
 
-        # Spec tables on Amazon
+        # Amazon Product Overview table (key specs right under price on modern pages)
+        for row in soup.select("#productOverview_feature_div tr"):
+            cells = row.find_all("td")
+            if len(cells) >= 2:
+                k = cells[0].get_text(" ", strip=True)
+                v = cells[1].get_text(" ", strip=True).replace("\u200e", "").strip()
+                if k and v:
+                    specs[k] = v
+
+        # Technical Details & Detail Bullets
         for row in soup.select(
             "#productDetails_techSpec_section_1 tr, "
             "#productDetails_techSpec_section_2 tr, "
@@ -91,13 +134,12 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
                 if k and v:
                     specs[k] = v
 
-        # Detail bullets fallback
         for li in soup.select("#detailBullets_feature_div li span.a-list-item"):
             parts = [p.strip() for p in li.get_text(" ", strip=True).replace("\u200e", "").split(":", 1)]
             if len(parts) == 2 and parts[0] and parts[1]:
                 specs.setdefault(parts[0], parts[1])
 
-        # Selected variation attributes (crucial for colour / size / RAM!)
+        # Selected variation attributes (classic twister + modern inline-twister)
         for sel in soup.select("#twister [id^='variation_'] .selection, #twister-plus-inline-twister .selection"):
             parent = sel.find_parent(id=re.compile(r"^variation_"))
             key = parent.get("id", "variation").replace("variation_", "").replace("_name", "") if parent else "selected_variant"
@@ -105,9 +147,17 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
             if val:
                 specs[f"selected_{key}"] = val
 
+        for dim in ("color_name", "size_name", "style_name"):
+            el = soup.select_one(f"#inline-twister-expanded-dimension-text-{dim}")
+            if el:
+                val = el.get_text(" ", strip=True)
+                if val:
+                    specs[f"selected_{dim.replace('_name', '')}"] = val
+
     # JSON-LD enrichment
     for item in json_ld:
-        title = title or str(item.get("name") or "")
+        if not title:
+            title = _clean_amazon_title(str(item.get("name") or ""))
         if not brand and isinstance(item.get("brand"), dict):
             brand = str(item["brand"].get("name") or "")
         elif not brand and isinstance(item.get("brand"), str):
@@ -124,8 +174,11 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
                 price = f"₹{p}"
 
     if not title and markdown:
-        first_line = next((ln.strip("# ").strip() for ln in markdown.splitlines() if ln.strip()), "")
-        title = first_line[:220]
+        for ln in markdown.splitlines():
+            cand_title = _clean_amazon_title(ln.strip("# ").strip())
+            if cand_title and len(cand_title) > 10:
+                title = cand_title[:220]
+                break
 
     return {
         "title": title,
@@ -145,21 +198,24 @@ def _build_default_queries(product: CanonicalProduct) -> dict[str, list[str]]:
     for p in platforms:
         domain = f"{p.value}.com"
         q_list: list[str] = []
-        if product.model_code and len(product.model_code) >= 5:
-            q_list.append(f'site:{domain} "{product.model_code}"')
 
         if product.category == Category.SMARTPHONES:
             attr = f"{product.ram_gb}GB {product.storage_gb}GB" if product.ram_gb and product.storage_gb else ""
             q_list.append(f"site:{domain} {product.brand} {product.model_name} {attr}".strip())
+            if product.model_code and len(product.model_code) >= 5:
+                q_list.append(f'site:{domain} {product.brand} "{product.model_code}"')
         elif product.category == Category.TELEVISIONS:
             inch = f"{int(product.screen_size_inches)} inch" if product.screen_size_inches else ""
+            if product.model_code and len(product.model_code) >= 5:
+                q_list.append(f'site:{domain} {product.brand} "{product.model_code}" TV')
             q_list.append(f"site:{domain} {product.brand} {product.model_name} {inch} TV".strip())
         else:
             col = product.colour or product.colour_family or ""
             q_list.append(f"site:{domain} {product.brand} {product.model_name} {col}".strip())
+            if product.model_code and len(product.model_code) >= 5:
+                q_list.append(f'site:{domain} {product.brand} "{product.model_code}"')
 
         q_list.append(f"site:{domain} {product.brand} {product.model_name}".strip())
-        # Deduplicate preserving order
         seen: set[str] = set()
         queries[p.value] = [q for q in q_list if not (q in seen or seen.add(q))]
     return queries
@@ -184,11 +240,11 @@ class AmazonExtractor:
         parsed = _parse_amazon_html(fetch_res.html, fetch_res.markdown, fetch_res.final_url)
         provider = fetch_res.provider
 
-        # Fallback to Serper snippet by ASIN if Amazon blocked and no scraper succeeded
+        # Fallback to Serper snippet by ASIN if Amazon blocked or title wasn't found
         if not parsed["title"] and asin and self.search.is_configured:
             serp_hits = await self.search.search_raw(f'site:amazon.in "{asin}"', num=3)
             if serp_hits:
-                parsed["title"] = serp_hits[0].title
+                parsed["title"] = _clean_amazon_title(serp_hits[0].title) or serp_hits[0].title
                 parsed["markdown_excerpt"] = serp_hits[0].snippet
                 provider = "serper_fallback"
 
@@ -198,20 +254,15 @@ class AmazonExtractor:
                 "Add a FIRECRAWL_API_KEY or SCRAPERAPI_KEY in .env to bypass Amazon anti-bot checks."
             )
 
-        # Normalize via LLM when available; fall back to deterministic heuristics
         canonical = await self._normalize_with_llm(parsed, resolved_url, asin, provider)
         if canonical is None:
             canonical = self._normalize_heuristic(parsed, resolved_url, asin, provider)
 
-        if not canonical.search_queries:
-            canonical.search_queries = _build_default_queries(canonical)
-        else:
-            # Ensure every required target platform has fallback queries
-            defaults = _build_default_queries(canonical)
-            for p_key, q_list in defaults.items():
-                existing = canonical.search_queries.get(p_key) or []
-                merged = existing + [q for q in q_list if q not in existing]
-                canonical.search_queries[p_key] = merged[:3]
+        defaults = _build_default_queries(canonical)
+        for p_key, q_list in defaults.items():
+            existing = canonical.search_queries.get(p_key) or []
+            merged = existing + [q for q in q_list if q not in existing]
+            canonical.search_queries[p_key] = merged[:3]
 
         return canonical
 
@@ -225,7 +276,7 @@ class AmazonExtractor:
         if not self.llm.is_configured:
             return None
 
-        spec_lines = "\n".join(f"- {k}: {v}" for k, v in list(parsed["specs"].items())[:25])
+        spec_lines = "\n".join(f"- {k}: {v}" for k, v in list(parsed["specs"].items())[:30])
         bullet_lines = "\n".join(f"- {b}" for b in parsed["bullets"])
         prompt = f"""Extract canonical product details from this Amazon India listing.
 
@@ -245,8 +296,8 @@ Return a JSON object with these exact keys:
   (use "apparel" ONLY for T-shirts, polos, or jerseys)
 - "brand": clean canonical brand name (e.g., "Apple", "Samsung", "Nike", "U.S. Polo Assn.")
 - "brand_aliases": list of alternative names/sub-brands if any (e.g., ["USPA"])
-- "model_name": clean product/model name WITHOUT brand, RAM/storage, colour, or marketing filler (e.g., "Galaxy S24 5G", "Air Force 1 '07", "Bravia 2 4K Ultra HD Smart LED Google TV")
-- "model_code": exact manufacturer model/part/style code if present (e.g., "SM-S921B", "K-55S25B", "CW2288-111"), else null
+- "model_name": clean product/model name WITHOUT brand, RAM/storage, colour, or marketing filler
+- "model_code": exact manufacturer model/part/style code if present (e.g., "SM-S921B", "55NU870BPLA", "CW2288-111"), else null
 - "ram_gb": integer RAM in GB for smartphones (else null)
 - "storage_gb": integer storage in GB for smartphones (else null, convert 1TB -> 1024)
 - "screen_size_inches": number in inches for televisions (else null; convert cm to nearest standard TV inch size like 43, 55, 65)
@@ -266,7 +317,6 @@ Return a JSON object with these exact keys:
         except Exception:
             category = Category.UNSUPPORTED
 
-        # Cross-verify numeric specs with deterministic parsers if LLM missed them
         full_text = f"{parsed['title']} {spec_lines} {bullet_lines}"
         ram_gb = data.get("ram_gb")
         storage_gb = data.get("storage_gb")
@@ -279,7 +329,13 @@ Return a JSON object with these exact keys:
         if category == Category.TELEVISIONS and screen_inches is None:
             screen_inches = parse_screen_size_inches(full_text)
 
-        colour = data.get("colour") or parsed["specs"].get("selected_color") or parsed["specs"].get("Colour") or parsed["specs"].get("Color")
+        colour = (
+            data.get("colour")
+            or parsed["specs"].get("selected_color")
+            or parsed["specs"].get("Colour")
+            or parsed["specs"].get("Color")
+            or extract_colour_from_text(parsed["title"])
+        )
         _, col_family = normalize_colour(data.get("colour_family") or colour)
 
         return CanonicalProduct(
@@ -314,16 +370,20 @@ Return a JSON object with these exact keys:
         full_text = f"{title} {' '.join(f'{k} {v}' for k, v in specs.items())} {' '.join(parsed['bullets'])}"
         category = _guess_category_heuristic(full_text)
 
-        brand = parsed["brand"] or specs.get("Brand") or specs.get("Manufacturer") or title.split()[0]
-        brand = normalize_brand(brand).title() if brand else "Unknown"
+        raw_brand = parsed["brand"] or specs.get("Brand") or specs.get("Manufacturer") or title.split()[0]
+        brand = normalize_brand(raw_brand).title() if raw_brand else "Unknown"
 
         ram_gb, storage_gb = parse_ram_storage(full_text) if category == Category.SMARTPHONES else (None, None)
         screen_size = parse_screen_size_inches(full_text) if category == Category.TELEVISIONS else None
-        colour = specs.get("selected_color") or specs.get("Colour") or specs.get("Color")
+        colour = (
+            specs.get("selected_color")
+            or specs.get("Colour")
+            or specs.get("Color")
+            or extract_colour_from_text(full_text)
+        )
         _, colour_family = normalize_colour(colour)
         model_code = specs.get("Item model number") or specs.get("Model Number") or specs.get("Part Number")
 
-        # Strip common noise from title for fallback model_name
         clean_model = re.sub(r"\([^)]*\)", " ", title)
         clean_model = re.sub(r"\|.*$", "", clean_model)
         clean_model = re.sub(rf"^{re.escape(brand)}\s+", "", clean_model, flags=re.IGNORECASE).strip()
