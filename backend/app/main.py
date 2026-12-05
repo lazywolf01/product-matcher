@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 from typing import AsyncGenerator
@@ -47,6 +48,11 @@ matcher_service = ProductMatcherService(fetcher=fetcher, search=search_client, l
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/version")
+async def version() -> dict[str, str]:
+    return {"commit": os.environ.get("RENDER_GIT_COMMIT", "unknown")[:7]}
 
 
 @app.get("/api/status", response_model=ProviderStatus)
