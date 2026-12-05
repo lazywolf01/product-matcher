@@ -796,7 +796,7 @@ class ProductMatcherService:
         async def _load(hit: SearchHit) -> CandidatePage:
             async with sem:
                 res = await self._fetch_with_retry(hit.url, prefer_js=prefer_js)
-                return parse_candidate_page(
+                cand = parse_candidate_page(
                     platform=platform,
                     hit=hit,
                     html=res.html,
@@ -804,6 +804,10 @@ class ProductMatcherService:
                     provider=res.provider,
                     error=res.error if not res.ok else None,
                 )
+                # Backstop: a store's generic landing page parsed as a "listing" is a block, not a product
+                if not cand.fetch_error and re.match(r"\s*online shopping", cand.title, flags=re.I):
+                    cand.fetch_error = f"Store served its landing page instead of the listing ({cand.title[:50]})"
+                return cand
 
         candidates = list(await asyncio.gather(*[_load(h) for h in hits]))
         if log is not None:

@@ -95,6 +95,9 @@ def is_soft_block(requested_url: str, final_url: str, html: str) -> bool:
     title = (m.group(1) if m else "").strip().lower()
     if any(marker in title for marker in HOMEPAGE_TITLE_MARKERS):
         return True
+    # Flipkart's landing page for blocked clients; never present on real product pages
+    if "online shopping india" in html[:300000].lower():
+        return True
     # No product data at all (no JSON-LD Product, no Myntra pdpData) = not a real product page
     has_product_ld = re.search(r'"@type"\s*:\s*\[?\s*"Product"', html, flags=re.I)
     return not has_product_ld and "pdpdata" not in html.lower()
