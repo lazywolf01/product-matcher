@@ -78,6 +78,7 @@ def is_blocked_response(status_code: int, html: str) -> bool:
 
 HOMEPAGE_TITLE_MARKERS = (
     "online shopping site for mobiles",   # Flipkart homepage
+    "online shopping india | buy mobiles",  # Flipkart landing page served to blocked clients
     "online shopping for women, men, kids",  # Myntra homepage
     "online shopping for women men kids",
 )
@@ -94,9 +95,9 @@ def is_soft_block(requested_url: str, final_url: str, html: str) -> bool:
     title = (m.group(1) if m else "").strip().lower()
     if any(marker in title for marker in HOMEPAGE_TITLE_MARKERS):
         return True
-    # No product data at all (no JSON-LD, no Myntra pdpData, no <h1>) = not a real product page
-    lower = html.lower()
-    return "application/ld+json" not in lower and "pdpdata" not in lower and "<h1" not in lower
+    # No product data at all (no JSON-LD Product, no Myntra pdpData) = not a real product page
+    has_product_ld = re.search(r'"@type"\s*:\s*\[?\s*"Product"', html, flags=re.I)
+    return not has_product_ld and "pdpdata" not in html.lower()
 
 
 class HybridFetcher:
