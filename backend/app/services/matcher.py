@@ -818,15 +818,17 @@ class ProductMatcherService:
         rejected_notes: list[str] = []
         unverified: list[CandidatePage] = []
         for idx, cand in enumerate(candidates):
+            if cand.fetch_error:
+                # Page not opened: what we "parsed" may be a block/landing page, so judge nothing
+                cand.judged_by, cand.verdict = "blocked", "unverified"
+                cand.verdict_reason = (cand.fetch_error or "")[:200]
+                unverified.append(cand)
+                continue
             hard_reject = apply_hard_guardrails(source, cand)
             if hard_reject is not None:
                 _record(cand, "rule", hard_reject)
                 if hard_reject.verdict == "wrong_variant" and hard_reject.reason:
                     rejected_notes.append(hard_reject.reason)
-            elif cand.fetch_error:
-                cand.judged_by, cand.verdict = "blocked", "unverified"
-                cand.verdict_reason = (cand.fetch_error or "")[:200]
-                unverified.append(cand)
             else:
                 surviving.append((idx, cand))
 
