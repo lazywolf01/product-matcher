@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 import re
 from typing import Optional
 from urllib.parse import parse_qs, quote_plus, urlencode, urljoin, urlparse, urlunparse
@@ -17,6 +18,7 @@ class SearchHit:
     position: int = 0
 
 
+logger = logging.getLogger("search")
 FLIPKART_KEEP_PARAMS = {"pid", "lid"}
 ACCESSORY_SLUGS = (
     "back-cover",
@@ -134,6 +136,7 @@ class SerperSearchClient:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code >= 400:
+                    logger.warning("Serper HTTP %s for %r: %s", resp.status_code, query, resp.text[:200])
                     return []
                 data = resp.json()
                 hits: list[SearchHit] = []
@@ -149,7 +152,8 @@ class SerperSearchClient:
                             )
                         )
                 return hits
-        except Exception:
+        except Exception as exc:
+            logger.warning("Serper error for %r: %r", query, exc)
             return []
 
     async def search_platform(

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Optional
 import asyncio
+import re
 from urllib.parse import urlparse
 import httpx
 
@@ -73,6 +74,29 @@ def is_blocked_response(status_code: int, html: str) -> bool:
     if "<title>access denied</title>" in sample or "<title>robot check</title>" in sample:
         return True
     return False
+
+
+HOMEPAGE_TITLE_MARKERS = (
+    "online shopping site for mobiles",   # Flipkart homepage
+    "online shopping for women, men, kids",  # Myntra homepage
+    "online shopping for women men kids",
+)
+
+
+def is_soft_block(requested_url: str, final_url: str, html: str) -> bool:
+    """A product URL that came back as the store's homepage (or redirected to it) is a disguised block."""
+    req_path = urlparse(requested_url).path.lower()
+    if not ("/p/" in req_path or req_path.endswith("/buy")):
+        return False
+    if urlparse(final_url).path in ("", "/"):
+        return True
+    m = re.search(r"<title[^>]*>(.*?)</title>", html[:20000], flags=re.I | re.S)
+    title = (m.group(1) if m else "").strip().lower()
+    if any(marker in title for marker in HOMEPAGE_TITLE_MARKERS):
+        return True
+    # No product data at all (no JSON-LD, no Myntra pdpData, no <h1>) = not a real product page
+    lower = html.lower()
+    return "application/ld+json" not in lower and "pdpdata" not in lower and "<h1" not in lower
 
 
 class HybridFetcher:
@@ -181,7 +205,7 @@ class HybridFetcher:
                 async with CurlAsyncSession(impersonate="chrome124", timeout=self.settings.request_timeout_seconds) as s:
                     resp = await s.get(url, headers=DEFAULT_HEADERS, allow_redirects=True)
                     html = resp.text or ""
-                    blocked = is_blocked_response(resp.status_code, html)
+                    blocked = is_blocked_response(resp.status_code, html) or is_soft_block(url, str(resp.url), html)
                     return FetchResult(
                         url=url,
                         final_url=str(resp.url),
@@ -189,7 +213,7 @@ class HybridFetcher:
                         html=html,
                         provider="direct_curl_cffi",
                         blocked=blocked,
-                        error="Blocked by anti-bot check" if blocked else None,
+                        error=("Blocked or redirected to homepage" if blocked else None),
                     )
             except Exception as exc:
                 last_err = str(exc)
@@ -205,7 +229,7 @@ class HybridFetcher:
             ) as client:
                 resp = await client.get(url)
                 html = resp.text or ""
-                blocked = is_blocked_response(resp.status_code, html)
+                blocked = is_blocked_response(resp.status_code, html) or is_soft_block(url, str(resp.url), html)
                 return FetchResult(
                     url=url,
                     final_url=str(resp.url),
@@ -213,7 +237,7 @@ class HybridFetcher:
                     html=html,
                     provider="direct_httpx",
                     blocked=blocked,
-                    error="Blocked by anti-bot check" if blocked else None,
+                    error=("Blocked or redirected to homepage" if blocked else None),
                 )
         except Exception as exc:
             return FetchResult(
