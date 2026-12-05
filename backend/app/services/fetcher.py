@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Optional
 import asyncio
+from urllib.parse import urlparse
 import httpx
 
 from app.config import Settings
@@ -82,8 +83,25 @@ class HybridFetcher:
       3. Optional local Playwright headless browser
     """
 
+    # Max simultaneous requests to one store across ALL running matches. Without this, four
+    # concurrent lookups fire ~24 parallel requests at Flipkart/Myntra and get rate-blocked.
+    PER_HOST_CONCURRENCY = 2
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._host_semaphores: dict[str, asyncio.Semaphore] = {}
+
+    def _host_semaphore(self, url: str) -> asyncio.Semaphore:
+        host = urlparse(url).netloc.lower().removeprefix("www.")
+        sem = self._host_semaphores.get(host)
+        if sem is None:
+            sem = asyncio.Semaphore(self.PER_HOST_CONCURRENCY)
+            self._host_semaphores[host] = sem
+        return sem
+
+    async def fetch(self, url: str, *, prefer_js: bool = False) -> FetchResult:
+        async with self._host_semaphore(url):
+            return await self._fetch_tiers(url, prefer_js=prefer_js)
 
     async def resolve_redirects(self, url: str) -> str:
         """Follow short-link redirects (e.g., amzn.in) to canonical URL."""
@@ -100,7 +118,7 @@ class HybridFetcher:
         except Exception:
             return url
 
-    async def fetch(self, url: str, *, prefer_js: bool = False) -> FetchResult:
+    async def _fetch_tiers(self, url: str, *, prefer_js: bool = False) -> FetchResult:
         # Tier 1: Direct HTTP unless caller explicitly requires JS rendering and a cloud scraper is available
         has_cloud_scraper = bool(self.settings.firecrawl_api_key or self.settings.scraperapi_key)
         if not (prefer_js and has_cloud_scraper and self.settings.scraper_priority != "direct_only"):

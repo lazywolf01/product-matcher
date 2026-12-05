@@ -1,6 +1,6 @@
 export type Category = 'smartphones' | 'televisions' | 'sneakers' | 'apparel' | 'unsupported';
 export type Platform = 'flipkart' | 'croma' | 'myntra';
-export type StockStatus = 'in_stock' | 'out_of_stock' | 'not_listed';
+export type StockStatus = 'in_stock' | 'out_of_stock' | 'not_listed' | 'unknown';
 
 export interface CanonicalProduct {
   asin: string;

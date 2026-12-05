@@ -317,3 +317,65 @@ def test_visio_world_vw_brand_alias_and_deep_flipkart_specs():
 
 
 
+
+
+# --- Regressions from the $cruge review -------------------------------------------------
+
+def test_storage_1tb_same_on_both_scales():
+    from app.services.normalizer import normalize_storage_gb
+
+    assert normalize_storage_gb(1000) == normalize_storage_gb(1024) == 1024
+    assert normalize_storage_gb(2000) == 2048
+    assert normalize_storage_gb(256) == 256
+
+
+def test_multicolour_needs_every_colour_to_match():
+    assert colours_compatible("Team Navy Blue 2/White", "White") is True  # one listed colour is a subset
+    assert colours_compatible("Team Navy Blue 2/White", "Black & White") is False
+    assert colours_compatible("Grey Mist/Racer Blue", "Grey") is True
+    assert colours_compatible("Black", "Grey Melange") is False
+
+
+def _cand(title, platform=Platform.FLIPKART, **kw):
+    return CandidatePage(platform=platform, url="https://www.flipkart.com/x/p/itm1", title=title, **kw)
+
+
+def _src(title, category, model_name, **kw):
+    return CanonicalProduct(source_url="https://www.amazon.in/dp/X", title=title, category=category,
+                            brand=kw.pop("brand", "Brand"), model_name=model_name, **kw)
+
+
+def test_guardrails_from_review():
+    redmi = _src("REDMI A7 Pro 5G (Black, 4GB RAM, 64GB)", Category.SMARTPHONES, "A7 Pro 5G",
+                 brand="Redmi", ram_gb=4, storage_gb=64, colour="Black")
+    assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 4G (4GB RAM, 64GB, Black)", brand="Redmi")).verdict == "different_product"
+    assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 5G (Orange, 64 GB) (4 GB RAM)", brand="Redmi", colour="Orange")) is not None
+    assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 5G (Black, 64 GB) (4 GB RAM)", brand="Redmi", colour="Black")) is None
+
+    iphone = _src("Apple iPhone 18 Pro (1 TB) - Black", Category.SMARTPHONES, "iPhone 18 Pro", brand="Apple", storage_gb=1000)
+    assert apply_hard_guardrails(iphone, _cand("Apple iPhone 18 Pro (Black, 1 TB)", brand="Apple", storage_gb=1024)) is None
+    assert apply_hard_guardrails(iphone, _cand("Apple iPhone 17 Pro (Black, 1 TB)", brand="Apple", storage_gb=1024)) is not None
+
+    sony = _src("Sony BRAVIA 2M2 55 K-55S25BM2", Category.TELEVISIONS, "BRAVIA 2M2", brand="Sony",
+                model_code="K-55S25BM2", screen_size_inches=55.0)
+    assert apply_hard_guardrails(sony, _cand("Sony Bravia 2M2 139 cm (55 inch) K-55S25M2", brand="Sony", model_code="K-55S25M2")) is not None
+    assert apply_hard_guardrails(sony, _cand("Sony Bravia 2M2 139 cm (55 inch) K-55S25BM2", brand="Sony", model_code="K55S25BM2")) is None
+
+    conv = _src("Converse Chuck Taylor All Star Ox Canvas Sneaker Black", Category.SNEAKERS,
+                "Chuck Taylor All Star Ox", brand="Converse", colour="Black")
+    assert apply_hard_guardrails(conv, _cand("Converse Chuck Taylor All Star Leather Sneakers (Black)", brand="Converse", colour="Black")) is not None
+
+    tiro = _src("adidas TIRO 23 League Jersey", Category.APPAREL, "TIRO 23 League Jersey", brand="adidas",
+                colour="Team Navy Blue 2/White")
+    assert apply_hard_guardrails(tiro, _cand("ADIDAS Men Fortore 23 Football Jersey", brand="ADIDAS", colour="Navy Blue")) is not None
+    assert apply_hard_guardrails(tiro, _cand("ADIDAS Men Black & White Tiro 23 League Jersey", brand="ADIDAS", colour="White")) is not None
+    assert apply_hard_guardrails(tiro, _cand("ADIDAS Men Navy Blue Tiro 23 League Jersey", brand="ADIDAS", colour="Navy Blue")) is None
+
+
+def test_review_regression_harness_all_pass():
+    import asyncio
+    import app.services.matcher as m
+    from scripts.review_regression import run
+
+    m.RETRY_DELAY_SECONDS = 0
+    assert asyncio.run(run()) == 0

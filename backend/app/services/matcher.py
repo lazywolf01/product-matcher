@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 import re
 from typing import Any, Optional
 from bs4 import BeautifulSoup
@@ -13,7 +14,7 @@ from app.models.schemas import (
     PlatformResult,
     StockStatus,
 )
-from app.services.fetcher import HybridFetcher
+from app.services.fetcher import FetchResult, HybridFetcher
 from app.services.llm import LLMClient
 from app.services.normalizer import (
     brands_match,
@@ -24,6 +25,7 @@ from app.services.normalizer import (
     extract_json_ld_products,
     is_accessory_listing,
     normalize_brand,
+    normalize_storage_gb,
     parse_ram_storage,
     parse_screen_size_inches,
     screen_sizes_match,
@@ -35,6 +37,8 @@ from app.services.search import (
     extract_product_links_from_search_html,
 )
 
+
+RETRY_DELAY_SECONDS = 1.5
 
 PLATFORM_DISPLAY_NAMES = {
     Platform.FLIPKART: "Flipkart",
@@ -273,11 +277,96 @@ def parse_candidate_page(
     )
 
 
+GENERIC_MODEL_WORDS = {
+    "men", "mens", "women", "womens", "unisex", "boys", "girls", "kids", "adult",
+    "shoe", "shoes", "sneaker", "sneakers", "running", "walking", "casual", "sports", "sport", "trainers",
+    "jersey", "shirt", "tshirt", "tee", "polo", "cotton", "regular", "fit", "slim", "solid", "round",
+    "neck", "crew", "football", "printed", "half", "sleeve", "sleeves", "low", "top", "high",
+    "smart", "led", "tv", "television", "series", "ultra", "hd", "4k", "uhd", "android", "google",
+    "phone", "mobile", "smartphone", "5g", "4g", "the", "and", "with", "for", "new", "edition", "inch", "inches",
+}
+MATERIALS = ("leather", "canvas", "suede", "mesh", "knit", "denim", "nubuck", "corduroy")
+
+
+def _norm_code(code: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]", "", (code or "").lower())
+
+
+def _network_generation(text: str) -> Optional[str]:
+    lower = text.lower()
+    has5 = bool(re.search(r"\b5g\b", lower))
+    has4 = bool(re.search(r"\b4g\b", lower))
+    if has5 and not has4:
+        return "5g"
+    if has4 and not has5:
+        return "4g"
+    return None
+
+
+def _materials(text: str) -> set[str]:
+    lower = text.lower()
+    return {m for m in MATERIALS if re.search(rf"\b{m}\b", lower)}
+
+
+def _distinctive_model_tokens(model_name: str) -> list[str]:
+    tokens = re.findall(r"[a-z0-9]+", model_name.lower())
+    return [t for t in tokens if t not in GENERIC_MODEL_WORDS and len(t) >= 2 and re.search(r"[a-z]", t)]
+
+
+def _conflicting_model_codes(source: CanonicalProduct, cand: CandidatePage) -> Optional[str]:
+    """Return the candidate's model code when it is a *different* code from the same family (K-55S25M2 vs K-55S25BM2)."""
+    src_code = _norm_code(source.model_code)
+    if len(src_code) < 5:
+        return None
+    codes = []
+    if cand.model_code:
+        codes.append(cand.model_code)
+    codes += re.findall(r"\b[A-Za-z0-9][A-Za-z0-9\-/]{4,}[A-Za-z0-9]\b", f"{cand.title} {cand.url}")
+    family = []
+    for raw in codes:
+        c = _norm_code(raw)
+        # Same family = same first 4 characters, contains letters and digits
+        if len(c) >= 5 and c[:4] == src_code[:4] and re.search(r"\d", c) and re.search(r"[a-z]", c):
+            family.append((raw, c))
+    if not family:
+        return None
+    if any(c in src_code or src_code in c for _, c in family):
+        return None
+    return family[0][0]
+
+
 def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Optional[MatchVerdict]:
     """
     Returns a rejecting MatchVerdict immediately when a mandatory deterministic rule
     is clearly violated; returns None if candidate passes to semantic/AI verification.
     """
+    cand_text = f"{cand.title} {cand.url.replace('-', ' ')}"
+
+    # Model name: the distinctive words of the model (TIRO, Revolution, Chuck Taylor, A7...) must appear.
+    # Stops "Fortore 23" being accepted for "TIRO 23" because both say "23 Jersey".
+    distinct = _distinctive_model_tokens(source.model_name)
+    if distinct:
+        hay = " ".join(re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''}".lower()))
+        found = sum(1 for t in distinct if re.search(rf"\b{re.escape(t)}\b", hay))
+        if found * 2 < len(distinct):
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.9,
+                reason=f"Different model ({cand.title[:70]}).",
+                brand_match=True,
+            )
+
+    # Model code: a different code from the same family is a different product
+    if source.category in (Category.SMARTPHONES, Category.TELEVISIONS):
+        other_code = _conflicting_model_codes(source, cand)
+        if other_code:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.95,
+                reason=f"Different model code ({other_code} vs {source.model_code}).",
+                brand_match=True,
+            )
+
     if source.category in (Category.SMARTPHONES, Category.TELEVISIONS):
         if is_accessory_listing(cand.title, cand.url) and not is_accessory_listing(source.title, source.source_url):
             return MatchVerdict(
@@ -301,6 +390,39 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
             )
 
     if source.category == Category.SMARTPHONES:
+        # Model number must match exactly for phones (iPhone 17 Pro is not iPhone 18 Pro)
+        src_nums = set(re.findall(r"\b\d+\b", source.model_name))
+        cand_nums = set(re.findall(r"\b\d+\b", cand_text))
+        if src_nums and not src_nums <= cand_nums:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.9,
+                reason=f"Different model number ({cand.title[:70]}).",
+                brand_match=True,
+            )
+        # 4G and 5G versions are different phones (REDMI A7 Pro 4G vs 5G)
+        src_gen = _network_generation(f"{source.title} {source.model_name}")
+        cand_gen = _network_generation(cand.title)
+        if src_gen and cand_gen and src_gen != cand_gen:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.95,
+                reason=f"Found the {cand_gen.upper()} model instead of the {src_gen.upper()} model.",
+                brand_match=True,
+            )
+        # Colour is part of the variant: an orange phone is not the black one
+        col_compat = colours_compatible(source.colour, cand.colour or extract_colour_from_text(cand.title))
+        if col_compat is False:
+            return MatchVerdict(
+                verdict="wrong_variant",
+                confidence=0.85,
+                reason=f"Colour mismatch ({cand.colour or cand.title[:40]} vs {source.colour}).",
+                brand_match=True,
+                model_match=True,
+                attribute_match=False,
+            )
+        src_storage = normalize_storage_gb(source.storage_gb)
+        cand_storage = normalize_storage_gb(cand.storage_gb)
         if source.ram_gb and cand.ram_gb and source.ram_gb != cand.ram_gb:
             return MatchVerdict(
                 verdict="wrong_variant",
@@ -310,11 +432,11 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 model_match=True,
                 attribute_match=False,
             )
-        if source.storage_gb and cand.storage_gb and source.storage_gb != cand.storage_gb:
+        if src_storage and cand_storage and src_storage != cand_storage:
             return MatchVerdict(
                 verdict="wrong_variant",
                 confidence=0.95,
-                reason=f"Found {cand.storage_gb}GB storage variant instead of {source.storage_gb}GB.",
+                reason=f"Found {cand_storage}GB storage variant instead of {src_storage}GB.",
                 brand_match=True,
                 model_match=True,
                 attribute_match=False,
@@ -333,12 +455,27 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 )
 
     elif source.category in (Category.SNEAKERS, Category.APPAREL):
-        compat = colours_compatible(source.colour, cand.colour)
-        if compat is False:
+        # Check the page's colour field AND the colours named in the listing title:
+        # Myntra's baseColour is often just one colour of a two-colour jersey.
+        for cand_colour in (cand.colour, cand.title):
+            compat = colours_compatible(source.colour, cand_colour)
+            if compat is False:
+                return MatchVerdict(
+                    verdict="wrong_variant",
+                    confidence=0.9,
+                    reason=f"Colour mismatch ({cand_colour[:50]} vs {source.colour}).",
+                    brand_match=True,
+                    model_match=True,
+                    attribute_match=False,
+                )
+        # Material is part of the product: a leather Chuck Taylor is not the canvas one
+        src_mat = _materials(source.title)
+        cand_mat = _materials(cand.title)
+        if src_mat and cand_mat and not (src_mat & cand_mat):
             return MatchVerdict(
-                verdict="wrong_variant",
+                verdict="different_product",
                 confidence=0.9,
-                reason=f"Colour mismatch ({cand.colour} vs {source.colour}).",
+                reason=f"Different material ({', '.join(sorted(cand_mat))} vs {', '.join(sorted(src_mat))}).",
                 brand_match=True,
                 model_match=True,
                 attribute_match=False,
@@ -350,7 +487,7 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
 def _check_required_attributes(source: CanonicalProduct, cand: CandidatePage) -> bool:
     if source.category == Category.SMARTPHONES:
         return (source.ram_gb == cand.ram_gb or source.ram_gb is None) and (
-            source.storage_gb == cand.storage_gb or source.storage_gb is None
+            source.storage_gb is None or normalize_storage_gb(source.storage_gb) == normalize_storage_gb(cand.storage_gb)
         )
     if source.category == Category.TELEVISIONS:
         return screen_sizes_match(source.screen_size_inches, cand.screen_size_inches) if source.screen_size_inches else True
@@ -445,11 +582,24 @@ class ProductMatcherService:
             max_candidates=4,
             exclude_accessories=exclude_acc,
         )
+        store_search_blocked = False
         if not hits:
             # Fallback to direct store search page if Google/Serper returned 0 links
-            hits = await self._direct_store_search(source, platform, exclude_accessories=exclude_acc)
+            hits, store_search_blocked = await self._direct_store_search(
+                source, platform, exclude_accessories=exclude_acc
+            )
 
         if not hits:
+            if store_search_blocked:
+                return PlatformResult(
+                    platform=platform,
+                    platform_name=p_name,
+                    status=StockStatus.UNKNOWN,
+                    reason=f"Couldn't check {p_name}: Google found no listing and {p_name} blocked its own search page.",
+                    confidence=0.0,
+                    candidates_checked=0,
+                    warning=f"{p_name} blocked the search. Try again later.",
+                )
             warning = None
             if not self.search.is_configured:
                 warning = "SERPER_API_KEY not configured; fallback search returned 0 results."
@@ -463,7 +613,7 @@ class ProductMatcherService:
                 warning=warning,
             )
 
-        candidates, providers_used, exact_matches, rejected_notes = await self._evaluate_hits(
+        candidates, providers_used, exact_matches, rejected_notes, unverified = await self._evaluate_hits(
             source, platform, hits
         )
 
@@ -471,27 +621,40 @@ class ProductMatcherService:
         # try 1 direct store search on Flipkart/Croma/Myntra before concluding Not listed.
         if not exact_matches:
             seen = {h.url for h in hits}
-            extra_hits = await self._direct_store_search(
+            extra_hits, _ = await self._direct_store_search(
                 source,
                 platform,
                 exclude_urls=seen,
                 exclude_accessories=exclude_acc,
             )
             if extra_hits:
-                c2, p2, m2, r2 = await self._evaluate_hits(source, platform, extra_hits)
+                c2, p2, m2, r2, u2 = await self._evaluate_hits(source, platform, extra_hits)
                 candidates.extend(c2)
                 providers_used = sorted(set(providers_used) | set(p2))
                 exact_matches.extend(m2)
                 rejected_notes.extend(r2)
+                unverified.extend(u2)
+
+        if not exact_matches and unverified:
+            # Some listings that might be the product could not be opened. Saying "Not listed"
+            # here would be a guess; say we could not check instead (and do not cache it).
+            return PlatformResult(
+                platform=platform,
+                platform_name=p_name,
+                status=StockStatus.UNKNOWN,
+                reason=(
+                    f"Couldn't check {p_name}: it blocked {len(unverified)} of {len(candidates)} "
+                    f"possible listings, so we can't say whether it is listed."
+                ),
+                confidence=0.0,
+                closest_rejected_note=rejected_notes[0] if rejected_notes else None,
+                candidates_checked=len(candidates),
+                providers_used=providers_used,
+                warning=f"{p_name} blocked {len(unverified)} listing(s). Try again later.",
+            )
 
         if not exact_matches:
-            blocked_count = sum(1 for c in candidates if c.fetch_error)
             warning = None
-            if blocked_count == len(candidates) and candidates:
-                warning = (
-                    f"{p_name} blocked direct scraping for all {blocked_count} candidates. "
-                    "Add FIRECRAWL_API_KEY or SCRAPERAPI_KEY for reliable verification."
-                )
             closest_note = rejected_notes[0] if rejected_notes else None
             reason = f"Exact product/variant is not listed on {p_name}."
             if closest_note:
@@ -542,7 +705,8 @@ class ProductMatcherService:
         *,
         exclude_urls: Optional[set[str]] = None,
         exclude_accessories: bool = False,
-    ) -> list[SearchHit]:
+    ) -> tuple[list[SearchHit], bool]:
+        """Returns (hits, blocked). blocked=True means the store refused its search page."""
         # When an exact model code exists on TVs/electronics, search the store directly by model code first
         if source.model_code and len(source.model_code) >= 5 and source.category == Category.TELEVISIONS:
             query_str = source.model_code
@@ -560,29 +724,46 @@ class ProductMatcherService:
             query_str = " ".join(p for p in parts if p)
 
         search_url = build_store_search_url(platform, query_str)
-        res = await self.fetcher.fetch(search_url, prefer_js=(platform != Platform.FLIPKART))
+        res = await self._fetch_with_retry(search_url, prefer_js=(platform != Platform.FLIPKART))
         if not res.ok:
-            return []
-        return extract_product_links_from_search_html(
+            return [], True
+        hits = extract_product_links_from_search_html(
             platform,
             res.html,
             exclude_urls=exclude_urls,
             exclude_accessories=exclude_accessories,
             limit=3,
         )
+        return hits, False
+
+    async def _fetch_with_retry(self, url: str, *, prefer_js: bool) -> FetchResult:
+        """Stores block bursts of requests; one paced retry recovers many of those blocks."""
+        res = await self.fetcher.fetch(url, prefer_js=prefer_js)
+        if not res.ok:
+            await asyncio.sleep(RETRY_DELAY_SECONDS * (1 + random.random()))
+            res = await self.fetcher.fetch(url, prefer_js=prefer_js)
+        return res
 
     async def _evaluate_hits(
         self,
         source: CanonicalProduct,
         platform: Platform,
         hits: list[SearchHit],
-    ) -> tuple[list[CandidatePage], list[str], list[tuple[CandidatePage, MatchVerdict]], list[str]]:
+    ) -> tuple[
+        list[CandidatePage], list[str], list[tuple[CandidatePage, MatchVerdict]], list[str], list[CandidatePage]
+    ]:
+        """Returns (candidates, providers, exact_matches, rejected_notes, unverified).
+
+        unverified = listings we could not open that the title alone does not rule out.
+        They are never accepted as matches (we can't see the product or its stock),
+        and they stop us from claiming "Not listed".
+        """
         sem = asyncio.Semaphore(3)
         prefer_js = platform == Platform.MYNTRA
 
         async def _load(hit: SearchHit) -> CandidatePage:
             async with sem:
-                res = await self.fetcher.fetch(hit.url, prefer_js=prefer_js)
+                res = await self._fetch_with_retry(hit.url, prefer_js=prefer_js)
                 return parse_candidate_page(
                     platform=platform,
                     hit=hit,
@@ -597,11 +778,14 @@ class ProductMatcherService:
 
         surviving: list[tuple[int, CandidatePage]] = []
         rejected_notes: list[str] = []
+        unverified: list[CandidatePage] = []
         for idx, cand in enumerate(candidates):
             hard_reject = apply_hard_guardrails(source, cand)
             if hard_reject is not None:
                 if hard_reject.verdict == "wrong_variant" and hard_reject.reason:
                     rejected_notes.append(hard_reject.reason)
+            elif cand.fetch_error:
+                unverified.append(cand)
             else:
                 surviving.append((idx, cand))
 
@@ -622,7 +806,7 @@ class ProductMatcherService:
             elif v.verdict == "wrong_variant" and v.reason:
                 rejected_notes.append(v.reason)
 
-        return candidates, providers_used, exact_matches, rejected_notes
+        return candidates, providers_used, exact_matches, rejected_notes, unverified
 
     async def _verify_batch_with_llm(
         self,
@@ -688,7 +872,12 @@ Return JSON with key "verdicts" mapping string candidate index (e.g. "0") to:
 }}
 Be strict:
 - Reject accessories (phone cases, covers, tempered glass, remotes, wall mounts) as "different_product".
-- If the model matches but RAM, storage, screen size, or colour is different, mark "wrong_variant", NEVER "exact_match"."""
+- If the model matches but RAM, storage, screen size, or colour is different, mark "wrong_variant", NEVER "exact_match".
+- Model codes must be identical apart from punctuation (K-55S25M2 is NOT K-55S25BM2).
+- 4G and 5G versions of a phone are different products.
+- Every colour of a multi-colour product must match (navy/white is NOT black/white).
+- A different material (leather vs canvas) or a different named model (Fortore 23 vs TIRO 23) is "different_product".
+- 1 TB = 1024 GB = 1000 GB; treat these as the same storage."""
 
         resp = await self.llm.generate_json(
             prompt,

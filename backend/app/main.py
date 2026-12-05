@@ -72,7 +72,7 @@ async def _run_match_pipeline(url: str, bypass_cache: bool) -> MatchResponse:
     if not is_amazon_url(clean_url):
         raise HTTPException(status_code=400, detail="Please enter a valid Amazon product URL (amazon.in or amzn.in).")
 
-    cache_key = f"match:v3:{clean_url}"
+    cache_key = f"match:v4:{clean_url}"
     if not bypass_cache:
         cached = cache.get(cache_key)
         if cached:
@@ -123,7 +123,7 @@ async def match_product_stream(req: MatchRequest) -> StreamingResponse:
             yield _sse("error", {"detail": "Please enter a valid Amazon product URL (amazon.in or amzn.in)."})
             return
 
-        cache_key = f"match:v3:{clean_url}"
+        cache_key = f"match:v4:{clean_url}"
         if not req.bypass_cache:
             cached = cache.get(cache_key)
             if cached:

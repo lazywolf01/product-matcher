@@ -21,6 +21,8 @@ class StockStatus(str, Enum):
     IN_STOCK = "in_stock"
     OUT_OF_STOCK = "out_of_stock"
     NOT_LISTED = "not_listed"
+    # The store blocked us from opening listings, so we cannot honestly say "Not listed"
+    UNKNOWN = "unknown"
 
 
 CATEGORY_PLATFORMS: dict[Category, list[Platform]] = {

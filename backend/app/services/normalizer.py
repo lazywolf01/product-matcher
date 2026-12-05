@@ -212,7 +212,19 @@ def parse_ram_storage(text: str) -> tuple[Optional[int], Optional[int]]:
                 storage_gb = val
                 break
 
-    return ram_gb, storage_gb
+    return ram_gb, normalize_storage_gb(storage_gb)
+
+
+def normalize_storage_gb(gb: Optional[int]) -> Optional[int]:
+    """Put storage on one scale: Amazon often writes 1 TB as "1000 GB", stores as 1 TB (1024 GB)."""
+    if gb is None:
+        return None
+    gb = int(gb)
+    if gb >= 900:
+        tb = max(round(gb / 1024), round(gb / 1000))
+        if abs(gb - tb * 1024) <= 50 or abs(gb - tb * 1000) <= 50:
+            return tb * 1024
+    return gb
 
 
 def parse_screen_size_inches(text: str) -> Optional[float]:
@@ -266,19 +278,42 @@ def normalize_colour(raw: Optional[str]) -> tuple[str, str]:
     return cleaned, cleaned
 
 
+def colour_families(text: Optional[str]) -> set[str]:
+    """All base colour families named in a string, e.g. "Team Navy Blue 2/White" -> {"blue", "white"}."""
+    if not text:
+        return set()
+    lower = re.sub(r"[^\w\s/&-]", " ", text.lower())
+    found: set[str] = set()
+    # Longest names first, blanking each hit so "navy blue" is not also counted as "blue" text elsewhere
+    for token in sorted(COLOUR_FAMILIES.keys(), key=len, reverse=True):
+        pattern = rf"\b{re.escape(token)}\b"
+        if re.search(pattern, lower):
+            found.add(COLOUR_FAMILIES[token])
+            lower = re.sub(pattern, " ", lower)
+    found.discard("multicolour")
+    return found
+
+
 def colours_compatible(c1: Optional[str], c2: Optional[str]) -> Optional[bool]:
     """
-    Returns True if colour families clearly align, False if they clearly conflict,
-    or None if one is ambiguous/marketing name (let vision/LLM decide).
+    Returns True if the colours align, False if they clearly conflict,
+    or None if one side is a marketing name with no known colour word (let vision/LLM decide).
+
+    Multi-colour names are compared as sets of colour families: they are compatible only when
+    one set contains the other ("Grey Mist/Racer Blue" vs "Grey" is fine, "Navy/White" vs
+    "Black/White" is not). Plain substring overlap is NOT enough: "White" is inside
+    "Team Navy Blue and White" but a white jersey is not the navy one.
     """
-    n1, f1 = normalize_colour(c1)
-    n2, f2 = normalize_colour(c2)
+    n1, _ = normalize_colour(c1)
+    n2, _ = normalize_colour(c2)
     if not n1 or not n2:
         return None
-    if n1 == n2 or n1 in n2 or n2 in n1:
+    if n1 == n2:
         return True
-    if f1 and f2 and f1 in COLOUR_FAMILIES.values() and f2 in COLOUR_FAMILIES.values():
-        return f1 == f2
+    f1 = colour_families(c1)
+    f2 = colour_families(c2)
+    if f1 and f2:
+        return f1 <= f2 or f2 <= f1
     return None
 
 

@@ -201,7 +201,9 @@ function StatusCard({ result }: { result: PlatformResult }) {
           <p className="text-xs font-semibold tracking-wider text-[#6d455b] uppercase">
             {result.platform_name}
           </p>
-          <span className="text-sm font-bold text-[#4a263a]">○ Not listed</span>
+          <span className="text-sm font-bold text-[#4a263a]">
+            {result.status === 'unknown' ? "? Couldn't check" : '○ Not listed'}
+          </span>
         </div>
       </div>
 
@@ -604,6 +606,10 @@ export default function App() {
                 <li>
                   <strong className="text-[#5b2342]">Not listed:</strong> That store doesn&apos;t
                   sell this exact item at all.
+                </li>
+                <li>
+                  <strong className="text-[#5b2342]">Couldn&apos;t check:</strong> The store blocked
+                  us from looking, so we won&apos;t guess. Try again in a minute.
                 </li>
               </ul>
             </div>

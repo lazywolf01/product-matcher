@@ -10,6 +10,7 @@ from app.services.normalizer import (
     extract_json_ld_products,
     normalize_brand,
     normalize_colour,
+    normalize_storage_gb,
     parse_ram_storage,
     parse_screen_size_inches,
 )
@@ -365,7 +366,7 @@ Return a JSON object with these exact keys:
             model_name=str(data.get("model_name") or parsed["title"]).strip(),
             model_code=data.get("model_code") or parsed["specs"].get("Item model number") or parsed["specs"].get("Model Number"),
             ram_gb=int(ram_gb) if ram_gb is not None else None,
-            storage_gb=int(storage_gb) if storage_gb is not None else None,
+            storage_gb=normalize_storage_gb(storage_gb),
             screen_size_inches=float(screen_inches) if screen_inches is not None else None,
             colour=colour,
             colour_family=col_family or None,
