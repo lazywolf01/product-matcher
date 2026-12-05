@@ -1,11 +1,13 @@
 import asyncio
 import json
+import logging
 import random
 import re
 from typing import Any, Optional
 from bs4 import BeautifulSoup
 
 from app.models.schemas import (
+    CandidateLog,
     CandidatePage,
     CanonicalProduct,
     Category,
@@ -38,6 +40,7 @@ from app.services.search import (
 )
 
 
+logger = logging.getLogger("matcher")
 RETRY_DELAY_SECONDS = 1.5
 
 PLATFORM_DISPLAY_NAMES = {
@@ -558,6 +561,12 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
     return MatchVerdict(verdict="different_product", confidence=0.7, reason="Model name did not sufficiently match.")
 
 
+def _record(cand: CandidatePage, judged_by: str, verdict: MatchVerdict) -> None:
+    cand.judged_by = judged_by
+    cand.verdict = verdict.verdict
+    cand.verdict_reason = verdict.reason
+
+
 class ProductMatcherService:
     def __init__(
         self,
@@ -570,6 +579,28 @@ class ProductMatcherService:
         self.llm = llm
 
     async def match_platform(self, source: CanonicalProduct, platform: Platform) -> PlatformResult:
+        """Match one store, and attach how every candidate listing was judged (for debugging misses)."""
+        log: list[CandidatePage] = []
+        result = await self._match_platform(source, platform, log)
+        result.checked = [
+            CandidateLog(
+                url=c.url,
+                title=c.title[:160],
+                judged_by=c.judged_by or "none",
+                verdict=c.verdict or "none",
+                reason=c.verdict_reason or "",
+                fetch_provider=c.fetch_provider,
+            )
+            for c in log
+        ]
+        for entry in result.checked:
+            logger.info("[%s] %s %s by %s: %s | %s", platform.value, source.asin, entry.verdict,
+                        entry.judged_by, entry.reason[:150], entry.url)
+        return result
+
+    async def _match_platform(
+        self, source: CanonicalProduct, platform: Platform, log: list[CandidatePage]
+    ) -> PlatformResult:
         p_name = PLATFORM_DISPLAY_NAMES[platform]
         queries = source.search_queries.get(platform.value) or [
             f"site:{platform.value}.com {source.brand} {source.model_name}"
@@ -614,7 +645,7 @@ class ProductMatcherService:
             )
 
         candidates, providers_used, exact_matches, rejected_notes, unverified = await self._evaluate_hits(
-            source, platform, hits
+            source, platform, hits, log
         )
 
         # If Serper only found wrong variants (e.g., 256GB instead of 512GB),
@@ -628,7 +659,7 @@ class ProductMatcherService:
                 exclude_accessories=exclude_acc,
             )
             if extra_hits:
-                c2, p2, m2, r2, u2 = await self._evaluate_hits(source, platform, extra_hits)
+                c2, p2, m2, r2, u2 = await self._evaluate_hits(source, platform, extra_hits, log)
                 candidates.extend(c2)
                 providers_used = sorted(set(providers_used) | set(p2))
                 exact_matches.extend(m2)
@@ -749,6 +780,7 @@ class ProductMatcherService:
         source: CanonicalProduct,
         platform: Platform,
         hits: list[SearchHit],
+        log: Optional[list[CandidatePage]] = None,
     ) -> tuple[
         list[CandidatePage], list[str], list[tuple[CandidatePage, MatchVerdict]], list[str], list[CandidatePage]
     ]:
@@ -774,6 +806,8 @@ class ProductMatcherService:
                 )
 
         candidates = list(await asyncio.gather(*[_load(h) for h in hits]))
+        if log is not None:
+            log.extend(candidates)
         providers_used = sorted({c.fetch_provider for c in candidates if c.fetch_provider != "none"})
 
         surviving: list[tuple[int, CandidatePage]] = []
@@ -782,9 +816,12 @@ class ProductMatcherService:
         for idx, cand in enumerate(candidates):
             hard_reject = apply_hard_guardrails(source, cand)
             if hard_reject is not None:
+                _record(cand, "rule", hard_reject)
                 if hard_reject.verdict == "wrong_variant" and hard_reject.reason:
                     rejected_notes.append(hard_reject.reason)
             elif cand.fetch_error:
+                cand.judged_by, cand.verdict = "blocked", "unverified"
+                cand.verdict_reason = (cand.fetch_error or "")[:200]
                 unverified.append(cand)
             else:
                 surviving.append((idx, cand))
@@ -793,8 +830,11 @@ class ProductMatcherService:
         if surviving:
             verdicts = await self._verify_batch_with_llm(source, surviving)
             for idx, cand in surviving:
-                if idx not in verdicts:
+                if idx in verdicts:
+                    _record(cand, "ai", verdicts[idx])
+                else:
                     verdicts[idx] = _heuristic_verdict(source, cand)
+                    _record(cand, "heuristic", verdicts[idx])
 
         exact_matches: list[tuple[CandidatePage, MatchVerdict]] = []
         for idx, cand in surviving:

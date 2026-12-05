@@ -164,7 +164,7 @@ class LLMClient:
                         return parsed
                     self._errors.append(f"{model}: unparseable response ({text[:80]!r})")
         except Exception as exc:
-            self._errors.append(f"Gemini request error: {exc}")
+            self._errors.append(f"Gemini request error: {type(exc).__name__}: {exc}")
         self.last_error = " | ".join(self._errors[-4:]) or "Gemini returned nothing"
         return None
 

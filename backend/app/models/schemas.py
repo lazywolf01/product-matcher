@@ -81,6 +81,19 @@ class CandidatePage(BaseModel):
     raw_text: str = ""
     fetch_provider: str = "unknown"
     fetch_error: Optional[str] = None
+    # Filled in during matching: who judged this listing ("rule", "ai", "heuristic", "blocked") and why
+    judged_by: Optional[str] = None
+    verdict: Optional[str] = None
+    verdict_reason: Optional[str] = None
+
+
+class CandidateLog(BaseModel):
+    url: str
+    title: str
+    judged_by: str
+    verdict: str
+    reason: str
+    fetch_provider: str
 
 
 class MatchVerdict(BaseModel):
@@ -106,6 +119,7 @@ class PlatformResult(BaseModel):
     candidates_checked: int = 0
     providers_used: list[str] = Field(default_factory=list)
     warning: Optional[str] = None
+    checked: list[CandidateLog] = Field(default_factory=list)
 
 
 class MatchResponse(BaseModel):

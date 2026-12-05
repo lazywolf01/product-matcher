@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ from app.services.matcher import PLATFORM_DISPLAY_NAMES, ProductMatcherService
 from app.services.search import SerperSearchClient
 
 
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 settings = get_settings()
 app = FastAPI(title=settings.app_name, version="1.0.0")
 
