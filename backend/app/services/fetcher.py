@@ -90,6 +90,8 @@ class HybridFetcher:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
+        # Firecrawl's free plan allows 2 concurrent scrapes for the whole key; more get HTTP 429.
+        self._firecrawl_sem = asyncio.Semaphore(2)
 
     def _host_semaphore(self, url: str) -> asyncio.Semaphore:
         host = urlparse(url).netloc.lower().removeprefix("www.")
@@ -140,6 +142,7 @@ class HybridFetcher:
             res = await provider_fn(url, prefer_js=prefer_js)
             if res.ok:
                 return res
+            direct.error = f"{direct.error}; {res.provider}: {res.error}"
 
         # Tier 3: Local Playwright fallback if enabled
         if self.settings.enable_playwright:
@@ -236,8 +239,19 @@ class HybridFetcher:
             "location": {"country": "IN", "languages": ["en-IN", "en"]},
         }
         try:
-            async with httpx.AsyncClient(timeout=max(self.settings.request_timeout_seconds, 35.0)) as client:
+            async with self._firecrawl_sem, httpx.AsyncClient(
+                timeout=max(self.settings.request_timeout_seconds, 45.0)
+            ) as client:
                 resp = await client.post(endpoint, headers=headers, json=payload)
+                for _ in range(2):  # rate-limited: wait as told (capped) and retry
+                    if resp.status_code != 429:
+                        break
+                    try:
+                        wait = min(float(resp.headers.get("retry-after", "5")), 12.0)
+                    except ValueError:
+                        wait = 5.0
+                    await asyncio.sleep(wait)
+                    resp = await client.post(endpoint, headers=headers, json=payload)
                 if resp.status_code >= 400:
                     return FetchResult(
                         url=url,
@@ -245,7 +259,7 @@ class HybridFetcher:
                         status_code=resp.status_code,
                         provider="firecrawl",
                         blocked=True,
-                        error=f"Firecrawl HTTP {resp.status_code}",
+                        error=f"Firecrawl HTTP {resp.status_code}: {resp.text[:120]}",
                     )
                 data = resp.json()
                 inner = data.get("data") or {}

@@ -13,7 +13,7 @@ class Settings(BaseSettings):
 
     app_name: str = "Cross-Platform Product Matcher"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_model: str = ""  # empty = use the best flash model Gemini lists for this key
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
 

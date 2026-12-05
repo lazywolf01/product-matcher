@@ -650,7 +650,7 @@ class ProductMatcherService:
                 closest_rejected_note=rejected_notes[0] if rejected_notes else None,
                 candidates_checked=len(candidates),
                 providers_used=providers_used,
-                warning=f"{p_name} blocked {len(unverified)} listing(s). Try again later.",
+                warning=f"{p_name} blocked {len(unverified)} listing(s): {(unverified[0].fetch_error or '')[:160]}",
             )
 
         if not exact_matches:

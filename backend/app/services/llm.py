@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import re
@@ -7,12 +8,12 @@ import httpx
 from app.config import Settings
 
 
+# Only a last resort: the live model list from ListModels is tried first.
 FALLBACK_GEMINI_MODELS = (
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
     "gemini-3.8-flash",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
 )
 
 
@@ -26,6 +27,9 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._resolved_gemini_model: Optional[str] = None
+        self._discovered_models: Optional[list[str]] = None
+        self._dead_models: set[str] = set()
+        self._errors: list[str] = []
         self.last_error: Optional[str] = None
 
     @property
@@ -73,29 +77,36 @@ class LLMClient:
         except Exception:
             return None
 
-    async def _discover_flash_model(self, client: httpx.AsyncClient) -> Optional[str]:
-        """Query Gemini ListModels to pick an active flash model for this API key."""
+    async def _list_flash_models(self, client: httpx.AsyncClient) -> list[str]:
+        """Ask Gemini which flash models this key can use right now (names change and old ones get retired)."""
+        if self._discovered_models is not None:
+            return self._discovered_models
         try:
             resp = await client.get(
-                "https://generativelanguage.googleapis.com/v1beta/models",
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
                 headers={"x-goog-api-key": self.settings.gemini_api_key},
             )
             if resp.status_code >= 400:
-                return None
-            models = resp.json().get("models") or []
-            candidates = [
+                self._errors.append(f"ListModels HTTP {resp.status_code}")
+                return []
+            names = [
                 m["name"].replace("models/", "")
-                for m in models
+                for m in resp.json().get("models") or []
                 if "flash" in m.get("name", "").lower()
                 and "generateContent" in (m.get("supportedGenerationMethods") or [])
-                and "tts" not in m.get("name", "").lower()
-                and "image" not in m.get("name", "").lower()
+                and not any(bad in m.get("name", "").lower() for bad in ("tts", "image", "audio", "live", "embedding"))
             ]
-            # Prefer lite / newer flash variants first
-            candidates.sort(key=lambda n: ("lite" not in n, n), reverse=False)
-            return candidates[0] if candidates else None
-        except Exception:
-            return None
+
+            def _key(n: str):
+                ver = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+                unstable = any(t in n for t in ("preview", "exp"))
+                return (unstable, -float(ver.group(1)) if ver else 0.0, "lite" in n, n)
+
+            self._discovered_models = sorted(names, key=_key)
+            return self._discovered_models
+        except Exception as exc:
+            self._errors.append(f"ListModels error: {exc}")
+            return []
 
     async def _gemini_json(
         self,
@@ -122,46 +133,39 @@ class LLMClient:
             body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
         headers = {"x-goog-api-key": self.settings.gemini_api_key, "Content-Type": "application/json"}
-        candidates: list[str] = []
-        for m in [self._resolved_gemini_model, self.settings.gemini_model, *FALLBACK_GEMINI_MODELS]:
-            if m and m not in candidates:
-                candidates.append(m)
-
+        self._errors = []
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                for model in candidates:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                    resp = await client.post(url, headers=headers, json=body)
-                    if resp.status_code < 400:
-                        self._resolved_gemini_model = model
-                        data = resp.json()
-                        cand_list = data.get("candidates") or []
-                        if not cand_list:
-                            continue
-                        text = cand_list[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                        parsed = _parse_json_loose(text)
-                        if parsed is not None:
-                            return parsed
-                    else:
-                        self.last_error = f"Gemini {model} HTTP {resp.status_code}: {resp.text[:160]}"
-                        # Stop retrying immediately on auth error
-                        if resp.status_code in (401, 403):
-                            return None
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                discovered = await self._list_flash_models(client)
+                candidates: list[str] = []
+                for m in [self._resolved_gemini_model, self.settings.gemini_model, *discovered, *FALLBACK_GEMINI_MODELS]:
+                    if m and m not in candidates and m not in self._dead_models:
+                        candidates.append(m)
 
-                # Last resort: dynamically query available Flash models
-                discovered = await self._discover_flash_model(client)
-                if discovered and discovered not in candidates:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{discovered}:generateContent"
-                    resp = await client.post(url, headers=headers, json=body)
-                    if resp.status_code < 400:
-                        self._resolved_gemini_model = discovered
-                        data = resp.json()
-                        cand_list = data.get("candidates") or []
-                        if cand_list:
-                            text = cand_list[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                            return _parse_json_loose(text)
+                for model in candidates[:6]:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    for attempt in range(2):
+                        resp = await client.post(url, headers=headers, json=body)
+                        if resp.status_code in (429, 500, 503) and attempt == 0:
+                            await asyncio.sleep(2.0)  # rate limit / overloaded: one short retry
+                            continue
+                        break
+                    if resp.status_code >= 400:
+                        self._errors.append(f"{model} HTTP {resp.status_code}: {resp.text[:120]}")
+                        if resp.status_code == 404:
+                            self._dead_models.add(model)  # retired model, never try it again
+                        if resp.status_code in (401, 403):
+                            break  # bad key: no model will work
+                        continue
+                    text = _response_text(resp.json())
+                    parsed = _parse_json_loose(text)
+                    if parsed is not None:
+                        self._resolved_gemini_model = model
+                        return parsed
+                    self._errors.append(f"{model}: unparseable response ({text[:80]!r})")
         except Exception as exc:
-            self.last_error = f"Gemini request error: {exc}"
+            self._errors.append(f"Gemini request error: {exc}")
+        self.last_error = " | ".join(self._errors[-4:]) or "Gemini returned nothing"
         return None
 
     async def _openai_json(
@@ -223,3 +227,12 @@ def _parse_json_loose(raw: str) -> Optional[dict[str, Any]]:
             return json.loads(match.group(0))
         except json.JSONDecodeError:
             return None
+
+
+def _response_text(data: dict[str, Any]) -> str:
+    """Join the answer text of the first candidate, skipping "thought" parts of thinking models."""
+    cand_list = data.get("candidates") or []
+    if not cand_list:
+        return ""
+    parts = (cand_list[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
