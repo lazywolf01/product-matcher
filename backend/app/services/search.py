@@ -222,30 +222,30 @@ class SerperSearchClient:
         max_candidates: int = 4,
         exclude_accessories: bool = False,
     ) -> list[SearchHit]:
-        seen_urls: set[str] = set()
-        candidates: list[SearchHit] = []
-
-        for q in queries:
-            raw_hits = await self.search_raw(q, num=8)
+        # Run every query (at most 4) and interleave their results, so a later, more precise query
+        # still contributes even when the first one already returned many listings.
+        per_query: list[list[SearchHit]] = []
+        for q in queries[:4]:
+            raw_hits = await self.search_raw(q, num=10)
+            valid = []
             for hit in raw_hits:
                 if not is_valid_product_url(platform, hit.url):
                     continue
                 if exclude_accessories and any(slug in hit.url.lower() for slug in ACCESSORY_SLUGS):
                     continue
-                canon = canonicalize_platform_url(platform, hit.url)
-                if canon in seen_urls:
-                    continue
-                seen_urls.add(canon)
-                candidates.append(
-                    SearchHit(
-                        url=canon,
-                        title=hit.title,
-                        snippet=hit.snippet,
-                        position=len(candidates) + 1,
-                    )
-                )
-                if len(candidates) >= max_candidates:
-                    return candidates
+                valid.append(SearchHit(url=canonicalize_platform_url(platform, hit.url), title=hit.title, snippet=hit.snippet))
+            per_query.append(valid)
+
+        seen_urls: set[str] = set()
+        candidates: list[SearchHit] = []
+        for rank in range(max((len(v) for v in per_query), default=0)):
+            for valid in per_query:
+                if rank < len(valid) and valid[rank].url not in seen_urls:
+                    seen_urls.add(valid[rank].url)
+                    hit = valid[rank]
+                    candidates.append(SearchHit(url=hit.url, title=hit.title, snippet=hit.snippet, position=len(candidates) + 1))
+                    if len(candidates) >= max_candidates:
+                        return candidates
         return candidates
 
     async def _duckduckgo_fallback(self, query: str, num: int = 6) -> list[SearchHit]:

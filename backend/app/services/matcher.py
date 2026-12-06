@@ -333,6 +333,37 @@ TITLE_FILLER_WORDS = {"self", "design", "pack", "lounge", "casuals", "relaxed", 
                       "pure", "soft", "collar", "full", "short", "basic", "style"}
 
 
+QUERY_WORD_FIXES = {"jsy": "jersey", "tee": "t-shirt", "m": "", "w": ""}
+GARMENT_WORDS = ("jersey", "polo", "t-shirt", "tshirt", "shirt", "sneakers", "shoes")
+
+
+def _simple_queries(source: CanonicalProduct) -> list[str]:
+    """Plain store-style queries, most specific first:
+    "Nike Revolution 8 men grey blue", then "Nike Revolution 8 men" (TVs/phones: with size/storage)."""
+    filler = {"4k", "ultra", "hd", "uhd", "smart", "led", "tv", "google", "android", "regular", "fit"}
+    words = [
+        QUERY_WORD_FIXES.get(w.lower(), w)
+        for w in re.findall(r"[A-Za-z0-9.]+", source.model_name)
+        if w.lower() not in filler
+    ][:5]
+    model = " ".join(w for w in words if w)
+    brand = source.brand or ""
+    if source.category == Category.TELEVISIONS:
+        size = f"{int(source.screen_size_inches)} inch" if source.screen_size_inches else ""
+        return [f"{brand} {model} {size}".strip(), f"{brand} {model}".strip()]
+    if source.category == Category.SMARTPHONES:
+        st = normalize_storage_gb(source.storage_gb) if source.storage_gb else None
+        storage = ("1 TB" if st >= 1000 else f"{st} GB") if st else ""
+        return [f"{brand} {model} {storage}".strip(), f"{brand} {model}".strip()]
+    title_l = source.title.lower()
+    garment = next((g for g in GARMENT_WORDS if re.search(rf"\b{g}\b", title_l) and g not in model.lower()), "")
+    gender = _gender(source.title) or ""
+    gender = "" if gender == "unisex" else gender
+    colours = " ".join(sorted(colour_families(source.colour)))
+    base = " ".join(p for p in (brand, model, garment, gender) if p)
+    return [f"{base} {colours}".strip(), base] if colours else [base]
+
+
 def _gender(text: str) -> Optional[str]:
     lower = text.lower()
     if re.search(r"\bunisex\b", lower):
@@ -745,26 +776,16 @@ class ProductMatcherService:
             f"site:{platform.value}.com {source.brand} {source.model_name}"
         ]
 
-        # Short, deterministic query as well: Amazon's long titles ("Xiaomi Smartchoice F Series ...")
-        # often miss the store listing that a plain "brand + model + key spec" query finds.
-        short_model = " ".join(re.findall(r"[A-Za-z0-9.]+", source.model_name)[:5])
-        spec = ""
-        if source.category == Category.TELEVISIONS and source.screen_size_inches:
-            spec = f"{int(source.screen_size_inches)} inch"
-        elif source.category == Category.SMARTPHONES and source.storage_gb:
-            st = normalize_storage_gb(source.storage_gb)
-            spec = "1 TB" if st and st >= 1000 else f"{st} GB"
-        elif source.colour:
-            spec = (colour_families(source.colour) and " ".join(sorted(colour_families(source.colour)))) or ""
-        simple_q = f"site:{platform.value}.com {source.brand} {short_model} {spec}".strip()
-        if simple_q not in queries:
-            queries = [queries[0], simple_q, *queries[1:]]
+        # Short, deterministic queries as well: Amazon's long titles ("Xiaomi Smartchoice F Series ...",
+        # "TIRO 23 JSY", colour "SHIMMER/LT COGNAC-SAIL") often miss listings a plain query finds.
+        simple = [f"site:{platform.value}.com {q}" for q in _simple_queries(source)]
+        queries = [queries[0], *[q for q in simple if q not in queries], *queries[1:]]
 
         exclude_acc = source.category in (Category.SMARTPHONES, Category.TELEVISIONS)
         hits = await self.search.search_platform(
             platform,
             queries,
-            max_candidates=8,
+            max_candidates=12,
             exclude_accessories=exclude_acc,
         )
         # Always also search the store itself and merge its top results with the web search results:
@@ -886,33 +907,31 @@ class ProductMatcherService:
         exclude_accessories: bool = False,
     ) -> tuple[list[SearchHit], bool]:
         """Returns (hits, blocked). blocked=True means the store refused its search page."""
-        # When an exact model code exists on TVs/electronics, search the store directly by model code first
+        # The store's own search, with short queries (top results of each, merged).
+        query_strs = _simple_queries(source)
         if source.model_code and len(source.model_code) >= 5 and source.category == Category.TELEVISIONS:
-            query_str = source.model_code
-        else:
-            parts = [source.brand, source.model_name]
-            if source.category == Category.SMARTPHONES:
-                if source.storage_gb:
-                    st = normalize_storage_gb(source.storage_gb)
-                    parts.append("1 TB" if st and st >= 1000 else f"{st} GB")
-            elif source.category == Category.TELEVISIONS and source.screen_size_inches:
-                parts.append(f"{int(source.screen_size_inches)} inch")
-            elif source.colour:
-                parts.append(source.colour)
-            query_str = " ".join(p for p in parts if p)
+            query_strs = [source.model_code, *query_strs]
+        query_strs = query_strs[:2]
 
-        search_url = build_store_search_url(platform, query_str)
-        res = await self._fetch_with_retry(search_url, prefer_js=(platform != Platform.FLIPKART))
-        if not res.ok:
-            return [], True
-        hits = extract_product_links_from_search_html(
-            platform,
-            res.html,
-            exclude_urls=exclude_urls,
-            exclude_accessories=exclude_accessories,
-            limit=6,
-        )
-        return hits, False
+        seen = set(exclude_urls or ())
+        hits: list[SearchHit] = []
+        blocked_count = 0
+        for query_str in query_strs:
+            search_url = build_store_search_url(platform, query_str)
+            res = await self._fetch_with_retry(search_url, prefer_js=(platform != Platform.FLIPKART))
+            if not res.ok:
+                blocked_count += 1
+                continue
+            new = extract_product_links_from_search_html(
+                platform,
+                res.html,
+                exclude_urls=seen,
+                exclude_accessories=exclude_accessories,
+                limit=5,
+            )
+            seen.update(h.url for h in new)
+            hits.extend(new)
+        return hits, blocked_count == len(query_strs)
 
     async def _fetch_with_retry(self, url: str, *, prefer_js: bool) -> FetchResult:
         """Stores block bursts of requests; one paced retry recovers many of those blocks."""
