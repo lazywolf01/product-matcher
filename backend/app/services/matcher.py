@@ -633,7 +633,7 @@ class ProductMatcherService:
                 )
             warning = None
             if not self.search.is_configured:
-                warning = "SERPER_API_KEY not configured; fallback search returned 0 results."
+                warning = "No search key (SERPER_API_KEY or FIRECRAWL_API_KEY) configured; fallback search returned 0 results."
             return PlatformResult(
                 platform=platform,
                 platform_name=p_name,

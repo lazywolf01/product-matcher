@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import asyncio
 import logging
 import re
 from typing import Optional
@@ -118,14 +119,69 @@ class SerperSearchClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
+        # Firecrawl allows few concurrent requests per key; keep searches from flooding it.
+        self._firecrawl_sem = asyncio.Semaphore(2)
+        # Once Serper says it is out of credits (or the key is bad), stop calling it for this process.
+        self._serper_dead = False
+
     @property
     def is_configured(self) -> bool:
-        return bool(self.settings.serper_api_key)
+        return bool(self.settings.serper_api_key or self.settings.firecrawl_api_key)
 
     async def search_raw(self, query: str, num: int = 8) -> list[SearchHit]:
-        if not self.settings.serper_api_key:
+        """Google results via Serper; Firecrawl search when Serper is missing or failing."""
+        if self.settings.serper_api_key and not self._serper_dead:
+            hits, ok = await self._serper_search(query, num)
+            if ok:
+                return hits
+        if self.settings.firecrawl_api_key:
+            hits, ok = await self._firecrawl_search(query, num)
+            if ok:
+                return hits
+        if not self.settings.serper_api_key and not self.settings.firecrawl_api_key:
             return await self._duckduckgo_fallback(query, num=num)
+        return []
 
+    async def _firecrawl_search(self, query: str, num: int) -> tuple[list[SearchHit], bool]:
+        url = "https://api.firecrawl.dev/v1/search"
+        headers = {
+            "Authorization": f"Bearer {self.settings.firecrawl_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {"query": query, "limit": num, "country": "in", "lang": "en"}
+        try:
+            async with self._firecrawl_sem, httpx.AsyncClient(timeout=30.0) as client:
+                resp = None
+                for attempt in range(3):
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 429 and attempt < 2:
+                        wait = min(float(resp.headers.get("retry-after", "5")), 12.0)
+                        await asyncio.sleep(wait)
+                        continue
+                    break
+                if resp.status_code >= 400:
+                    logger.warning("Firecrawl search HTTP %s for %r: %s", resp.status_code, query, resp.text[:200])
+                    return [], False
+                data = resp.json().get("data") or []
+                if isinstance(data, dict):  # v2 shape: {"web": [...]}
+                    data = data.get("web") or []
+                hits = [
+                    SearchHit(
+                        url=item.get("url") or "",
+                        title=item.get("title") or "",
+                        snippet=item.get("description") or "",
+                        position=idx,
+                    )
+                    for idx, item in enumerate(data, start=1)
+                    if item.get("url")
+                ]
+                logger.info("Firecrawl search %r -> %d hits", query, len(hits))
+                return hits, True
+        except Exception as exc:
+            logger.warning("Firecrawl search error for %r: %r", query, exc)
+            return [], False
+
+    async def _serper_search(self, query: str, num: int) -> tuple[list[SearchHit], bool]:
         url = "https://google.serper.dev/search"
         headers = {
             "X-API-KEY": self.settings.serper_api_key,
@@ -137,7 +193,10 @@ class SerperSearchClient:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code >= 400:
                     logger.warning("Serper HTTP %s for %r: %s", resp.status_code, query, resp.text[:200])
-                    return []
+                    body = resp.text.lower()
+                    if resp.status_code in (401, 403) or "credits" in body:
+                        self._serper_dead = True
+                    return [], False
                 data = resp.json()
                 hits: list[SearchHit] = []
                 for idx, item in enumerate(data.get("organic") or [], start=1):
@@ -151,10 +210,10 @@ class SerperSearchClient:
                                 position=idx,
                             )
                         )
-                return hits
+                return hits, True
         except Exception as exc:
             logger.warning("Serper error for %r: %r", query, exc)
-            return []
+            return [], False
 
     async def search_platform(
         self,
