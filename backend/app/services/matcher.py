@@ -289,6 +289,10 @@ GENERIC_MODEL_WORDS = {
     "smart", "led", "tv", "television", "series", "ultra", "hd", "4k", "uhd", "android", "google",
     "phone", "mobile", "smartphone", "5g", "4g", "the", "and", "with", "for", "new", "edition", "inch", "inches",
 }
+SNEAKER_SUBMODEL_WORDS = {
+    "lift", "move", "platform", "malden", "street", "tonal", "easyon", "flyease", "mid", "high", "hi",
+    "nature", "leather", "suede", "slip", "kids", "easy",
+}
 MATERIALS = ("leather", "canvas", "suede", "mesh", "knit", "denim", "nubuck", "corduroy")
 
 
@@ -319,6 +323,14 @@ def _distinctive_model_tokens(model_name: str) -> list[str]:
 
 TITLE_FILLER_WORDS = {"self", "design", "pack", "lounge", "casuals", "relaxed", "graphic", "print", "plain",
                       "pure", "soft", "collar", "full", "short", "basic", "style"}
+
+
+def _phone_colour_names_match(src: str, cand: str) -> bool:
+    """Phone colours are marketing names: all words of one name must appear in the other
+    ("Black" ~ "Stealth Black" ok; "Blush Red" vs "Rose Red" not ok)."""
+    a = set(re.findall(r"[a-z]+", src.lower()))
+    b = set(re.findall(r"[a-z]+", cand.lower()))
+    return bool(a and b) and (a <= b or b <= a)
 
 
 def _is_generic_title(source: CanonicalProduct, cand: CandidatePage) -> bool:
@@ -439,13 +451,22 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Found the {cand_gen.upper()} model instead of the {src_gen.upper()} model.",
                 brand_match=True,
             )
-        # Colour is part of the variant: an orange phone is not the black one
-        col_compat = colours_compatible(source.colour, cand.colour or extract_colour_from_text(cand.title))
-        if col_compat is False:
+        # A 5G phone's listing says "5G"; "Redmi A7 Pro" with no 5G on Croma is the 4G model.
+        if src_gen == "5g" and not re.search(r"\b5g\b", f"{cand.title} {cand.url.replace('-', ' ')}".lower()):
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.85,
+                reason=f"Listing is not the 5G model ({cand.title[:60]}).",
+                brand_match=True,
+            )
+        # Colour is part of the phone variant the reviewers check, by exact colour NAME:
+        # vivo "Rose Red" is not "Blush Red" even though both are red.
+        cand_colour = cand.colour or extract_colour_from_text(cand.title)
+        if source.colour and cand_colour and not _phone_colour_names_match(source.colour, cand_colour):
             return MatchVerdict(
                 verdict="wrong_variant",
                 confidence=0.85,
-                reason=f"Colour mismatch ({cand.colour or cand.title[:40]} vs {source.colour}).",
+                reason=f"Colour mismatch ({cand_colour} vs {source.colour}).",
                 brand_match=True,
                 model_match=True,
                 attribute_match=False,
@@ -496,6 +517,18 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     brand_match=True,
                     model_match=True,
                     attribute_match=False,
+                )
+        # Sub-models: "Chuck Taylor All Star Lift / Malden Street / Move" are not the plain shoe
+        if source.category == Category.SNEAKERS:
+            src_words = set(re.findall(r"[a-z]+", f"{source.title} {source.model_name}".lower()))
+            cand_words = set(re.findall(r"[a-z]+", f"{cand.title} {cand.url.replace('-', ' ')}".lower()))
+            extra = sorted((cand_words & SNEAKER_SUBMODEL_WORDS) - src_words)
+            if extra:
+                return MatchVerdict(
+                    verdict="different_product",
+                    confidence=0.85,
+                    reason=f"Different sub-model ({', '.join(extra)}): {cand.title[:60]}.",
+                    brand_match=True,
                 )
         # Material is part of the product: a leather Chuck Taylor is not the canvas one
         src_mat = _materials(source.title)
@@ -655,12 +688,12 @@ class ProductMatcherService:
             max_candidates=4,
             exclude_accessories=exclude_acc,
         )
-        store_search_blocked = False
-        if not hits:
-            # Fallback to direct store search page if Google/Serper returned 0 links
-            hits, store_search_blocked = await self._direct_store_search(
-                source, platform, exclude_accessories=exclude_acc
-            )
+        # Always also search the store itself and merge its top results with the web search results:
+        # web search misses new listings, the store's own search finds them.
+        store_hits, store_search_blocked = await self._direct_store_search(
+            source, platform, exclude_urls={h.url for h in hits}, exclude_accessories=exclude_acc
+        )
+        hits = hits + store_hits
 
         if not hits:
             if store_search_blocked:
@@ -689,24 +722,6 @@ class ProductMatcherService:
         candidates, providers_used, exact_matches, rejected_notes, unverified = await self._evaluate_hits(
             source, platform, hits, log
         )
-
-        # If Serper only found wrong variants (e.g., 256GB instead of 512GB),
-        # try 1 direct store search on Flipkart/Croma/Myntra before concluding Not listed.
-        if not exact_matches:
-            seen = {h.url for h in hits}
-            extra_hits, _ = await self._direct_store_search(
-                source,
-                platform,
-                exclude_urls=seen,
-                exclude_accessories=exclude_acc,
-            )
-            if extra_hits:
-                c2, p2, m2, r2, u2 = await self._evaluate_hits(source, platform, extra_hits, log)
-                candidates.extend(c2)
-                providers_used = sorted(set(providers_used) | set(p2))
-                exact_matches.extend(m2)
-                rejected_notes.extend(r2)
-                unverified.extend(u2)
 
         if not exact_matches and unverified:
             # Some listings that might be the product could not be opened. Saying "Not listed"
@@ -747,7 +762,9 @@ class ProductMatcherService:
         def _rank(pair: tuple[CandidatePage, MatchVerdict]) -> tuple[int, float]:
             cand, v = pair
             stock_score = 2 if cand.availability == StockStatus.IN_STOCK else (1 if cand.availability is None else 0)
-            return (stock_score, v.confidence)
+            # Phones may differ in colour, but prefer the same colour when the store has it
+            same_colour = 1 if colours_compatible(source.colour, cand.colour or cand.title) else 0
+            return (same_colour, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
         final_status = best_cand.availability or StockStatus.IN_STOCK
@@ -787,9 +804,8 @@ class ProductMatcherService:
             parts = [source.brand, source.model_name]
             if source.category == Category.SMARTPHONES:
                 if source.storage_gb:
-                    parts.append(f"{source.storage_gb} GB")
-                if source.colour:
-                    parts.append(source.colour)
+                    st = normalize_storage_gb(source.storage_gb)
+                    parts.append("1 TB" if st and st >= 1000 else f"{st} GB")
             elif source.category == Category.TELEVISIONS and source.screen_size_inches:
                 parts.append(f"{int(source.screen_size_inches)} inch")
             elif source.colour:
@@ -805,7 +821,7 @@ class ProductMatcherService:
             res.html,
             exclude_urls=exclude_urls,
             exclude_accessories=exclude_accessories,
-            limit=3,
+            limit=6,
         )
         return hits, False
 
@@ -962,15 +978,18 @@ Return JSON with key "verdicts" mapping string candidate index (e.g. "0") to:
   "model_match": true/false,
   "attribute_match": true/false
 }}
-Be strict:
+Be strict. The brand and model must match, plus ONLY these attributes for the category:
+  Smartphones: RAM, storage and colour name ("Rose Red" is NOT "Blush Red"; a 5G phone's listing must say 5G).
+  Televisions: screen size.  Sneakers: colour.  T-shirts, polos and jerseys: colour.
 - Reject accessories (phone cases, covers, tempered glass, remotes, wall mounts) as "different_product".
-- If the model matches but RAM, storage, screen size, or colour is different, mark "wrong_variant", NEVER "exact_match".
+- If the model matches but a required attribute above is different, mark "wrong_variant", NEVER "exact_match".
 - Model codes must be identical apart from punctuation (K-55S25M2 is NOT K-55S25BM2).
 - 4G and 5G versions of a phone are different products.
 - Every colour of a multi-colour product must match (navy/white is NOT black/white).
 - A different material (leather vs canvas) or a different named model (Fortore 23 vs TIRO 23) is "different_product".
 - 1 TB = 1024 GB = 1000 GB; treat these as the same storage.
-- Stores name generations differently: "BRAVIA 2 II" is the BRAVIA 2M2. When model codes are shown, judge by the code.
+- Stores name generations differently: "BRAVIA 2 II" (2025 model) IS the BRAVIA 2M2; plain "BRAVIA 2" (2024 model) is a different product. When model codes are shown, judge by the code.
+- A shortened code that is the start of the source code (page shows "K-55S25", source is K-55S25BM2) is NOT a conflict; judge by the name/year then. Only a different full code (K-55S25M2 vs K-55S25BM2) is a conflict.
 - For sneakers and clothing, the colour must be confirmed by the listing (title, URL, colour field or page text). If the listing does not show the source colour, it is "wrong_variant", not "exact_match".
 - Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name."""
 

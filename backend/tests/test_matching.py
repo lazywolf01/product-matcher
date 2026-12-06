@@ -379,3 +379,20 @@ def test_review_regression_harness_all_pass():
 
     m.RETRY_DELAY_SECONDS = 0
     assert asyncio.run(run()) == 0
+
+
+def test_phone_colour_names_and_5g_from_20_link_run():
+    vivo = CanonicalProduct(
+        source_url="https://www.amazon.in/dp/B0H3KZHC8L", platform_source="amazon", title="vivo Y31 5G (Blush Red, 6GB RAM, 128GB Storage)",
+        brand="vivo", model_name="Y31 5G", category=Category.SMARTPHONES, ram_gb=6, storage_gb=128, colour="Blush Red",
+    )
+    rose = _cand("Buy vivo Y31 5G (6GB RAM, 128GB, Rose Red) Online - Croma", brand="vivo", colour="Rose Red")
+    rose.ram_gb, rose.storage_gb = 6, 128
+    assert apply_hard_guardrails(vivo, rose) is not None
+    redmi = CanonicalProduct(
+        source_url="https://www.amazon.in/dp/B0GS5SM6JR", platform_source="amazon", title="REDMI A7 Pro 5G (Black, 4GB RAM, 64GB Storage)",
+        brand="Redmi", model_name="A7 Pro 5G", category=Category.SMARTPHONES, ram_gb=4, storage_gb=64, colour="Black",
+    )
+    c4g = _cand("Buy Redmi A7 Pro (4GB RAM, 64GB, Black) Online - Croma", brand="Redmi", colour="Black")
+    c4g.url = "https://www.croma.com/redmi-a7-pro-4gb-ram-64gb-black-/p/322535"
+    assert apply_hard_guardrails(redmi, c4g) is not None
