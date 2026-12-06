@@ -69,6 +69,12 @@ BRAND_ALIASES: dict[str, str] = {
 COLOUR_FAMILIES: dict[str, str] = {
     # Brand colour codes used in Amazon titles (adidas FTWWHT/CBLACK..., Nike LT/SMK...)
     "ftwwht": "white",
+    "greone": "grey",
+    "gretwo": "grey",
+    "grethr": "grey",
+    "grefou": "grey",
+    "grefiv": "grey",
+    "gresix": "grey",
     "ftwr white": "white",
     "cloud white": "white",
     "cblack": "black",
@@ -76,6 +82,9 @@ COLOUR_FAMILIES: dict[str, str] = {
     "tenabl": "blue",
     "conavy": "blue",
     "legink": "blue",
+    "aurink": "blue",
+    "aurora ink": "blue",
+    "collegiate navy": "blue",
     "scarle": "red",
     "seblbu": "blue",
     "dkblue": "blue",
@@ -311,7 +320,7 @@ def colour_families(text: Optional[str]) -> set[str]:
     return found
 
 
-def colours_compatible(c1: Optional[str], c2: Optional[str]) -> Optional[bool]:
+def colours_compatible(c1: Optional[str], c2: Optional[str], *, main_colour: bool = False) -> Optional[bool]:
     """
     Returns True if the colours align, False if they clearly conflict,
     or None if one side is a marketing name with no known colour word (let vision/LLM decide).
@@ -330,8 +339,62 @@ def colours_compatible(c1: Optional[str], c2: Optional[str]) -> Optional[bool]:
     f1 = colour_families(c1)
     f2 = colour_families(c2)
     if f1 and f2:
-        return f1 <= f2 or f2 <= f1
+        if f1 == f2:
+            return True
+        if main_colour and (f1 < f2 or f2 < f1):
+            # (Shoes) One name lists fewer colours. The main (first-named) colour must still agree: a plain "Grey"
+            # listing is not the "Aurora Ink/Grey/White" shoe, whose upper is navy.
+            p1, p2 = _primary_family(c1), _primary_family(c2)
+            if p1 and p2 and p1 != p2:
+                return False
+        if f1 < f2:
+            return _unnamed_parts_found(c1, c2)
+        if f2 < f1:
+            return _unnamed_parts_found(c2, c1)
+        return False
     return None
+
+
+def _colour_parts(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\s*[/,&|]\s*|\s+-\s+|-|\band\b", text.lower()) if p.strip()]
+
+
+def _primary_family(text: str) -> Optional[str]:
+    """Colour family of the first-named colour ("Aurora Ink/Grey/White" -> blue), None if unknown."""
+    for part in _colour_parts(text):
+        fams = colour_families(part)
+        if fams:
+            return sorted(fams)[0] if len(fams) == 1 else None
+        if re.sub(r"[^a-z]", "", part) in ("puma", "nike", "adidas", "core", "matte", "team"):
+            continue
+        return None  # first colour is a name we do not know
+    return None
+
+
+def _subsequence(short: str, long: str) -> bool:
+    it = iter(long)
+    return all(ch in it for ch in short)
+
+
+def _unnamed_parts_found(smaller: str, other: str) -> bool:
+    """
+    The colourway with fewer colours is only the same shoe if its other parts are also in the bigger one.
+    "Desert Dust-Black-Gum" is not "Black-Matte Silver" just because both contain black, while
+    "AURINK/GRESIX/FTWWHT" is "Aurora Ink/Grey/White" (brand codes are abbreviations of the names).
+    """
+    if re.search(r"\b(t-?shirts?|shirt|tee|polo|jersey|shoes?|sneakers?|men|women|neck|sleeve)\b", smaller.lower()):
+        return True  # a listing title, not a colourway: its other words are not colours
+    other_l = re.sub(r"[^a-z]", "", other.lower())
+    for part in re.split(r"\s*[/,&|]\s*|\s+-\s+|-|\band\b", smaller.lower()):
+        part = part.strip()
+        if not part or colour_families(part):
+            continue
+        letters = re.sub(r"[^a-z]", "", part)
+        if len(letters) < 3 or letters in ("puma", "nike", "adidas", "core", "matte", "colour", "color"):
+            continue
+        if letters not in other_l and not _subsequence(letters, other_l):
+            return False
+    return True
 
 
 def extract_json_ld_products(html: str) -> list[dict[str, Any]]:

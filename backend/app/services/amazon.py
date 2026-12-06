@@ -175,6 +175,20 @@ def _parse_amazon_html(html: str, markdown: str, final_url: str) -> dict[str, An
             if p:
                 price = f"₹{p}"
 
+    # Clothing/shoe pages with variations often leave the colour out of the visible title and specs, but
+    # the page's <title> still names it: "Nike Mens Regular Dri-FIT Legend T-Shirt Black/Matte Silver : Amazon.in".
+    if soup and title and not any(k in specs for k in ("selected_color", "Colour", "Color")):
+        page_title = (soup.title.get_text(" ", strip=True) if soup.title else "").split(" : ")[0]
+        title_words = set(re.findall(r"[a-z0-9]+", title.lower()))
+        fit_words = {"regular", "slim", "relaxed", "oversized", "loose", "fit", "mens", "men's", "womens", "women's"}
+        extra = [
+            w for w in page_title.split()
+            if w.lower() not in fit_words and not set(re.findall(r"[a-z0-9]+", w.lower())) <= title_words
+        ]
+        tail = " ".join(extra).strip(" ,-|")
+        if tail and len(tail) <= 40 and extract_colour_from_text(tail):
+            specs["page_title_colour"] = tail
+
     if not title and markdown:
         for ln in markdown.splitlines():
             cand_title = _clean_amazon_title(ln.strip("# ").strip())
@@ -360,6 +374,7 @@ Return a JSON object with these exact keys:
             or parsed["specs"].get("selected_color")
             or parsed["specs"].get("Colour")
             or parsed["specs"].get("Color")
+            or parsed["specs"].get("page_title_colour")
             or extract_colour_from_text(parsed["title"])
         )
         _, col_family = normalize_colour(data.get("colour_family") or colour)
@@ -405,6 +420,7 @@ Return a JSON object with these exact keys:
             specs.get("selected_color")
             or specs.get("Colour")
             or specs.get("Color")
+            or specs.get("page_title_colour")
             or extract_colour_from_text(full_text)
         )
         _, colour_family = normalize_colour(colour)

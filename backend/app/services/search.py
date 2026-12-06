@@ -20,7 +20,7 @@ class SearchHit:
 
 
 logger = logging.getLogger("search")
-FLIPKART_KEEP_PARAMS = {"pid", "lid"}
+FLIPKART_KEEP_PARAMS = {"pid"}
 ACCESSORY_SLUGS = (
     "back-cover",
     "phone-case",
@@ -38,9 +38,12 @@ def canonicalize_platform_url(platform: Platform, raw_url: str) -> str:
     parsed = urlparse(raw_url)
     if platform == Platform.FLIPKART:
         qs = parse_qs(parsed.query)
-        kept = {k: v[0] for k, v in qs.items() if k in FLIPKART_KEEP_PARAMS and v}
+        # The pid picks the variant; lid is only the seller listing and makes one product look like several
+        kept = {k: v[0] for k, v in qs.items() if k == "pid" and v}
         new_query = urlencode(kept)
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", new_query, ""))
+        # Hindi/Marathi/... copies of a page ("/hi/...", "/mr/...") are the same listing: use the English one
+        path = re.sub(r"^/(?:hi|mr|ta|te|kn|bn|gu|ml|pa|or|as)(?=/)", "", parsed.path)
+        return urlunparse(("https", "www.flipkart.com", path, "", new_query, ""))
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
 

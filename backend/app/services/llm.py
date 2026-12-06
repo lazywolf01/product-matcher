@@ -162,6 +162,8 @@ class LLMClient:
                             all_rate_limited = False
                         if resp.status_code >= 400:
                             self._errors.append(f"{model} HTTP {resp.status_code}: {resp.text[:120]}")
+                            if resp.status_code == 429 and "per day" in resp.text.lower().replace("perday", "per day"):
+                                self._dead_models.add(model)  # daily quota used up: skip it for this run
                             if resp.status_code == 404:
                                 self._dead_models.add(model)  # retired model, never try it again
                             if resp.status_code in (401, 403):

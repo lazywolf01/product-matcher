@@ -45,7 +45,9 @@ from app.services.search import (
 
 
 logger = logging.getLogger("matcher")
-_CODE_HASH = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:10]
+_CODE_HASH = hashlib.sha1(
+    Path(__file__).read_bytes() + (Path(__file__).parent / "normalizer.py").read_bytes()
+).hexdigest()[:10]
 RETRY_DELAY_SECONDS = 1.5
 
 PLATFORM_DISPLAY_NAMES = {
@@ -147,7 +149,9 @@ def parse_candidate_page(
             colour = pdp.get("baseColour") or colour
             attrs = pdp.get("articleAttributes") if isinstance(pdp.get("articleAttributes"), dict) else {}
             collection_name = attrs.get("Collection Name") or attrs.get("Model Name") or None
-            if collection_name in ("NA", ""):
+            if collection_name:
+                collection_name = re.sub(r"<[^>]+>", " ", str(collection_name)).strip() or None
+            if collection_name in ("NA", "", None):
                 collection_name = None
             for v in pdp.get("colours") or []:
                 if isinstance(v, dict) and v.get("url"):
@@ -274,6 +278,16 @@ def parse_candidate_page(
         )
         if mc_m:
             model_code = mc_m.group(1).strip()
+    if not model_code and html:
+        # Flipkart's page data puts the value before its label:
+        # "label_1":{"value":{"text":["USTSH1185"]}},"label_0":{"value":{"text":"Style Code"}}
+        mc_m = re.search(
+            r'"text":\["((?=[A-Za-z0-9\-/]*\d)[A-Za-z0-9][A-Za-z0-9\-/]{3,24})"\]\}\},"label_0":\{"value":\{"text":"'
+            r'(?:Style Code|Model Number|Model Name|Model ID)"',
+            html,
+        )
+        if mc_m:
+            model_code = mc_m.group(1).strip()
     if not model_code and soup is not None:
         # Flipkart's spec table: <div>Model Name</div><div>K-55S25M2</div>
         page_text = soup.get_text(" ", strip=True)
@@ -295,7 +309,7 @@ def parse_candidate_page(
         screen_size_inches=screen_size,
         colour=colour,
         price=price,
-        image_url=image_url,
+        image_url=_usable_image_url(image_url),
         availability=availability,
         availability_signals=signals,
         raw_text=combined_text[:3500],
@@ -502,6 +516,19 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     brand_match=True,
                 )
 
+    # Clothing and shoes: the listing's own style-code field (Flipkart "Style Code USTSH1185") names the
+    # exact design. A different code of the same family (USTSHS1533 vs USTSH1185) is a different product.
+    if source.category in (Category.APPAREL, Category.SNEAKERS) and cand.model_code:
+        src_code = _norm_code(source.model_code)
+        own_code = _norm_code(cand.model_code)
+        if len(src_code) >= 5 and len(own_code) >= 5 and src_code[:3] == own_code[:3] and src_code != own_code:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.95,
+                reason=f"Different style code on the listing ({cand.model_code} vs {source.model_code}).",
+                brand_match=True,
+            )
+
     # Model code: a different code from the same family is a different product
     if source.category in (Category.SMARTPHONES, Category.TELEVISIONS):
         other_code = _conflicting_model_codes(source, cand)
@@ -564,6 +591,22 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Listing is not the 5G model ({cand.title[:60]}).",
                 brand_match=True,
             )
+        # Model identifiers ("M17", "G96", "Y31", "A7") must appear as whole words: Galaxy A17 or F17
+        # is not the M17, vivo Y31t is not the Y31.
+        ident = [
+            t for t in re.findall(r"[a-z0-9]+", source.model_name.lower())
+            if re.search(r"[a-z]", t) and re.search(r"\d", t) and t not in ("5g", "4g", "3g")
+            and not re.fullmatch(r"\d+(gb|tb)", t)
+        ]
+        cand_words = set(re.findall(r"[a-z0-9]+", f"{cand.title} {cand.url.replace('-', ' ')}".lower()))
+        missing_ident = [t for t in ident if t not in cand_words]
+        if missing_ident:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.9,
+                reason=f"Different model (no {', '.join(missing_ident).upper()} in {cand.title[:60]}).",
+                brand_match=True,
+            )
         # Assignment: phones must match brand, model, RAM and storage. Colour may differ
         # (a same-colour listing is still preferred when ranking accepted listings).
         src_storage = normalize_storage_gb(source.storage_gb)
@@ -603,7 +646,9 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
         # Check the page's colour field AND the colours named in the listing title:
         # Myntra's baseColour is often just one colour of a two-colour jersey.
         for cand_colour in (cand.colour, cand.title):
-            compat = colours_compatible(source.colour, cand_colour)
+            compat = colours_compatible(
+                source.colour, cand_colour, main_colour=source.category == Category.SNEAKERS
+            )
             if compat is False:
                 return MatchVerdict(
                     verdict="wrong_variant",
@@ -612,6 +657,24 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     brand_match=True,
                     model_match=True,
                     attribute_match=False,
+                )
+        # Cut: a sleeveless/tank top or a long-sleeve top is a different garment from a regular tee
+        if source.category == Category.APPAREL:
+            def _cut(text: str) -> str:
+                t = text.lower().replace("-", " ")
+                if re.search(r"\b(sleeveless|tank|vest|singlet)\b", t):
+                    return "sleeveless"
+                if re.search(r"\b(long sleeves?|full sleeves?|long sleeved|full sleeved)\b", t):
+                    return "long sleeve"
+                return "regular"
+            src_cut = _cut(f"{source.title} {source.model_name}")
+            cand_cut = _cut(f"{cand.title} {cand.url.split('?')[0]}")
+            if src_cut != cand_cut:
+                return MatchVerdict(
+                    verdict="different_product",
+                    confidence=0.9,
+                    reason=f"Listing is a {cand_cut} top, source is a {src_cut} one ({cand.title[:50]}).",
+                    brand_match=True,
                 )
         # Gender: a women's listing is not the men's product (and vice versa); unisex matches both
         src_g = _gender(f"{source.title} {source.model_name}")
@@ -737,6 +800,25 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
     if not model_tokens:
         return MatchVerdict(verdict="different_product", confidence=0.5, reason="Insufficient model tokens.")
 
+    if source.category in (Category.SNEAKERS, Category.APPAREL):
+        # Only the listing's own name counts here; page text also mentions other products
+        cand_lower = f"{cand.title} {cand.url.replace('-', ' ')} {cand.collection_name or ''}".lower()
+    if source.category == Category.SNEAKERS:
+        # A sneaker's line name ("Smashic", "Grand Court") must be there in full: Puma Punch is not Puma Smashic
+        brand_words = set(re.findall(r"[a-z0-9]+", source.brand.lower()))
+        cand_words = set(re.findall(r"[a-z0-9]+", cand_lower))
+        filler = {"comfort", "everyday", "lifestyle", "fashion", "training", "outdoor", "daily", "trendy", "stylish", "lace", "up"}
+        missing = [
+            t for t in _distinctive_model_tokens(source.model_name)
+            if t not in brand_words and t not in cand_words and t not in filler
+        ]
+        if missing:
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.75,
+                reason=f"Model name {', '.join(missing)} not on the listing.",
+                brand_match=True,
+            )
     hits = sum(1 for t in model_tokens if t in cand_lower)
     ratio = hits / len(model_tokens)
 
@@ -759,6 +841,32 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
             attribute_match=False,
         )
     return MatchVerdict(verdict="different_product", confidence=0.7, reason="Model name did not sufficiently match.")
+
+
+def _usable_image_url(url: Optional[str]) -> Optional[str]:
+    """Myntra serves image URLs as templates ("h_($height),q_($qualityPercentage),w_($width)"): fill them in."""
+    if not url:
+        return url
+    url = str(url)
+    url = url.replace("($height)", "720").replace("($qualityPercentage)", "90").replace("($width)", "540")
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("http://"):
+        url = "https://" + url[len("http://"):]
+    return url
+
+
+def _listing_keys(url: str) -> set[str]:
+    """Ids that identify one store listing whatever the URL around them: Flipkart pid / itm id, Croma and Myntra number."""
+    keys = {f"pid:{m}" for m in re.findall(r"[?&]pid=([A-Z0-9]+)", url)}
+    path = url.split("?")[0].rstrip("/")
+    m = re.search(r"/p/(itm[a-z0-9]{6,})", path)
+    if m:
+        keys.add(f"itm:{m.group(1)}")
+    m = re.search(r"/p/(\d+)$|/(\d+)/buy$", path)
+    if m:
+        keys.add(f"id:{m.group(1) or m.group(2)}")
+    return keys or {path}
 
 
 def _record(cand: CandidatePage, judged_by: str, verdict: MatchVerdict) -> None:
@@ -948,17 +1056,24 @@ class ProductMatcherService:
             similarity = round(len(src_words & cand_words) / max(1, len(src_words | cand_words)), 2)
             # A listing that shows up several times (several variants accepted) is the main listing
             seen = base_counts.get(cand.url.split("?")[0], 1)
-            return (same_colour, similarity, seen, stock_score, v.confidence)
+            # The listing that carries the exact model/style code is the surest match of all
+            src_code = _norm_code(source.model_code)
+            code_hit = 1 if len(src_code) >= 5 and src_code in _norm_code(
+                f"{cand.model_code or ''} {cand.title} {cand.url}"
+            ) else 0
+            return (code_hit, same_colour, similarity, seen, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
         # Stores often list one product several times (Flipkart had 3 identical Converse listings):
         # show the others too, in rank order, so no valid listing is hidden.
         also_listed: list[str] = []
-        best_base = best_cand.url.split("?")[0]
+        shown_keys = _listing_keys(best_cand.url)
         for c, _ in sorted(exact_matches, key=_rank, reverse=True):
-            base = c.url.split("?")[0]
-            if base != best_base and c.url not in also_listed and all(base != u.split("?")[0] for u in also_listed):
-                also_listed.append(c.url.split("&lid")[0])
+            keys = _listing_keys(c.url)
+            if keys & shown_keys:
+                continue  # same listing under another URL (other language, slug or query)
+            shown_keys |= keys
+            also_listed.append(c.url.split("&lid")[0])
         final_status = best_cand.availability or StockStatus.IN_STOCK
         warning = None
         if best_cand.availability is None:
@@ -1097,6 +1212,7 @@ class ProductMatcherService:
                 if missing and fresh and self.llm.is_configured:
                     # Gemini sometimes drops candidates from a big batch; ask again for just those.
                     fresh.update(await self._verify_batch_with_llm(source, missing))
+                await self._check_designs(source, to_ask, fresh)
                 for idx, cand in to_ask:
                     if idx in fresh:
                         self._store_verdict(source, cand, fresh[idx])
@@ -1119,6 +1235,56 @@ class ProductMatcherService:
                 rejected_notes.append(v.reason)
 
         return candidates, providers_used, exact_matches, rejected_notes, unverified
+
+    async def _check_designs(
+        self,
+        source: CanonicalProduct,
+        asked: list[tuple[int, CandidatePage]],
+        verdicts: dict[int, MatchVerdict],
+    ) -> None:
+        """
+        Clothing and shoes accepted by the batch check without the exact style code get a second, one-to-one
+        look: source picture vs listing picture. A batch of nine images lets a navy polo with red tipping
+        pass for one with yellow tipping; a side-by-side pair does not.
+        """
+        if source.category not in (Category.APPAREL, Category.SNEAKERS) or not source.image_url:
+            return
+        src_code = _norm_code(source.model_code)
+        todo = []
+        for idx, cand in asked:
+            v = verdicts.get(idx)
+            if not v or v.verdict != "exact_match" or not cand.image_url:
+                continue
+            if len(src_code) >= 5 and src_code in _norm_code(f"{cand.model_code or ''} {cand.title} {cand.url}"):
+                continue  # the style code already proves it
+            todo.append((idx, cand))
+        if not todo:
+            return
+
+        async def one(idx: int, cand: CandidatePage) -> None:
+            prompt = f"""Image #1 is the Amazon product: {source.brand} {source.model_name}, colour "{source.colour}".
+Image #2 is a store listing: "{cand.title}", colour "{cand.colour}".
+Is image #2 the same design in the same colourway as image #1? Compare the main colour AND every contrast detail:
+collar/sleeve tipping colours, logo colour, stripes, print, sole and trim colours, sleeve length, neck type.
+Ignore the model, pose, background, angle and photo lighting. Small shade differences from lighting are fine;
+a different tipping, logo or stripe colour, or a different print, is NOT the same design.
+Return JSON: {{"same_design": true/false, "reason": "one short sentence"}}"""
+            resp = await self.llm.generate_json(
+                prompt,
+                system_instruction="You compare two product photos for an exact design match. Be strict.",
+                image_urls=[source.image_url, cand.image_url],
+            )
+            if isinstance(resp, dict) and resp.get("same_design") is False:
+                verdicts[idx] = MatchVerdict(
+                    verdict="wrong_variant",
+                    confidence=0.85,
+                    reason=f"Different design in the photos: {str(resp.get('reason', ''))[:150]}",
+                    brand_match=True,
+                    model_match=False,
+                    attribute_match=False,
+                )
+
+        await asyncio.gather(*(one(i, c) for i, c in todo[:6]))
 
     async def _verify_batch_with_llm(
         self,
@@ -1202,7 +1368,8 @@ Be strict. The brand and model must match, plus ONLY these attributes for the ca
 - Stores often give a simpler colour name. If the listing's colour is one of the source colours ("Grey" for "GREY MIST/RACER BLUE-BLACK"), and nothing on the listing contradicts the source colourway, treat the colour as confirmed.
 - When images are given, compare each candidate's image with image #1 (the Amazon source): the colourway must look the same. A plain white shoe is NOT a cognac/brown-accented one even if both are "white" in text.
 - "Store's model/collection name" is the store's own model field: if it equals the source model, the model is confirmed even when the title is generic.
-- Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name."""
+- Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name.
+- For clothing and sneakers, the design is part of the model: the contrast colours of tipping, stripes, logo and print must match the source image too. A navy polo with yellow collar tipping and a yellow logo is NOT a navy polo with red/white tipping and a red logo ("different_product"), even if both are "Navy". When the source shows a style code and the listing shows a different one, it is a different product."""
 
         resp = await self.llm.generate_json(
             prompt,
@@ -1226,4 +1393,21 @@ Be strict. The brand and model must match, plus ONLY these attributes for the ca
                 )
             except Exception:
                 continue
+        # Assignment: a phone in another colour is still a match. The guardrails already confirmed model,
+        # RAM and storage on these listings, so when the AI only objected to the colour, accept it.
+        if source.category == Category.SMARTPHONES:
+            by_idx = dict(surviving)
+            for idx, verdict in out.items():
+                cand = by_idx.get(idx)
+                if (
+                    cand is not None
+                    and verdict.verdict == "wrong_variant"
+                    and re.search(r"colou?r", verdict.reason, re.I)
+                    and source.ram_gb and cand.ram_gb == source.ram_gb
+                    and normalize_storage_gb(source.storage_gb)
+                    and normalize_storage_gb(cand.storage_gb) == normalize_storage_gb(source.storage_gb)
+                ):
+                    verdict.verdict = "exact_match"
+                    verdict.attribute_match = True
+                    verdict.reason = f"Same model, RAM and storage; colour differs ({cand.colour or 'other colour'}), which the rules allow."
         return out
