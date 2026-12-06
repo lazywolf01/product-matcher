@@ -20,6 +20,7 @@ from app.services.fetcher import FetchResult, HybridFetcher
 from app.services.llm import LLMClient
 from app.services.normalizer import (
     brands_match,
+    colour_families,
     colours_compatible,
     detect_stock_from_page,
     extract_colour_from_text,
@@ -316,6 +317,27 @@ def _distinctive_model_tokens(model_name: str) -> list[str]:
     return [t for t in tokens if t not in GENERIC_MODEL_WORDS and len(t) >= 2 and re.search(r"[a-z]", t)]
 
 
+TITLE_FILLER_WORDS = {"self", "design", "pack", "lounge", "casuals", "relaxed", "graphic", "print", "plain",
+                      "pure", "soft", "collar", "full", "short", "basic", "style"}
+
+
+def _is_generic_title(source: CanonicalProduct, cand: CandidatePage) -> bool:
+    """Clothing listings on Flipkart are titled "LEVI'S Solid Men Round Neck Black T-Shirt": no model name at all.
+    The model-name rule can't judge those, so they go to the AI/colour checks instead of being rejected."""
+    if source.category not in (Category.SNEAKERS, Category.APPAREL):
+        return False
+    brand_tokens = set(re.findall(r"[a-z0-9]+", (source.brand or "").lower())) | set(
+        re.findall(r"[a-z0-9]+", (cand.brand or "").lower())
+    )
+    for tok in re.findall(r"[a-z]+", cand.title.lower()):
+        if len(tok) < 3 or tok in GENERIC_MODEL_WORDS or tok in TITLE_FILLER_WORDS or tok in brand_tokens:
+            continue
+        if colour_families(tok):
+            continue
+        return False
+    return True
+
+
 def _conflicting_model_codes(source: CanonicalProduct, cand: CandidatePage) -> Optional[str]:
     """Return the candidate's model code when it is a *different* code from the same family (K-55S25M2 vs K-55S25BM2)."""
     src_code = _norm_code(source.model_code)
@@ -324,7 +346,10 @@ def _conflicting_model_codes(source: CanonicalProduct, cand: CandidatePage) -> O
     codes = []
     if cand.model_code:
         codes.append(cand.model_code)
-    codes += re.findall(r"\b[A-Za-z0-9][A-Za-z0-9\-/]{4,}[A-Za-z0-9]\b", f"{cand.title} {cand.url}")
+    # Also read the page text: store titles often omit the code (Flipkart "SONY BRAVIA 2M2 139 cm ...")
+    codes += re.findall(
+        r"\b[A-Za-z0-9][A-Za-z0-9\-/]{4,}[A-Za-z0-9]\b", f"{cand.title} {cand.url} {(cand.raw_text or '')[:20000]}"
+    )
     family = []
     for raw in codes:
         c = _norm_code(raw)
@@ -348,9 +373,10 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     # Model name: the distinctive words of the model (TIRO, Revolution, Chuck Taylor, A7...) must appear.
     # Stops "Fortore 23" being accepted for "TIRO 23" because both say "23 Jersey".
     distinct = _distinctive_model_tokens(source.model_name)
-    if distinct:
+    if distinct and not _is_generic_title(source, cand):
         hay = " ".join(re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''}".lower()))
-        found = sum(1 for t in distinct if re.search(rf"\b{re.escape(t)}\b", hay))
+        # Prefix match: "NU87" is in "NU870B", "2M2" in "2M2 Series"
+        found = sum(1 for t in distinct if re.search(rf"\b{re.escape(t)}", hay))
         if found * 2 < len(distinct):
             return MatchVerdict(
                 verdict="different_product",
@@ -473,7 +499,7 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 )
         # Material is part of the product: a leather Chuck Taylor is not the canvas one
         src_mat = _materials(source.title)
-        cand_mat = _materials(cand.title)
+        cand_mat = _materials(f"{cand.title} {cand.url.replace('-', ' ')}")
         if src_mat and cand_mat and not (src_mat & cand_mat):
             return MatchVerdict(
                 verdict="different_product",
@@ -495,8 +521,15 @@ def _check_required_attributes(source: CanonicalProduct, cand: CandidatePage) ->
     if source.category == Category.TELEVISIONS:
         return screen_sizes_match(source.screen_size_inches, cand.screen_size_inches) if source.screen_size_inches else True
     if source.category in (Category.SNEAKERS, Category.APPAREL):
-        compat = colours_compatible(source.colour, cand.colour or cand.title)
-        return compat is not False
+        if not source.colour:
+            return True
+        # The fallback must SEE the colour; "unknown colour" is not a match.
+        results = [
+            colours_compatible(source.colour, text)
+            for text in (cand.colour, cand.title, cand.url.replace("-", " "))
+            if text
+        ]
+        return True in results and False not in results
     return True
 
 
@@ -530,6 +563,15 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
                 model_match=True,
                 attribute_match=False,
             )
+
+    # A TV with a known model code is only confirmed by that code; similar names span model years.
+    if source.category == Category.TELEVISIONS and source.model_code and len(_norm_code(source.model_code)) >= 5:
+        return MatchVerdict(
+            verdict="wrong_variant",
+            confidence=0.6,
+            reason=f"Could not confirm model code {source.model_code} on the listing.",
+            brand_match=True,
+        )
 
     stop = {"5g", "4g", "with", "for", "men", "women", "smart", "led", "tv", "the", "and"}
     model_tokens = [t for t in re.findall(r"[a-z0-9]+", source.model_name.lower()) if t not in stop and len(t) > 1]
@@ -835,6 +877,10 @@ class ProductMatcherService:
         verdicts: dict[int, MatchVerdict] = {}
         if surviving:
             verdicts = await self._verify_batch_with_llm(source, surviving)
+            missing = [(i, c) for i, c in surviving if i not in verdicts]
+            if missing and verdicts and self.llm.is_configured:
+                # Gemini sometimes drops candidates from a big batch; ask again for just those.
+                verdicts.update(await self._verify_batch_with_llm(source, missing))
             for idx, cand in surviving:
                 if idx in verdicts:
                     _record(cand, "ai", verdicts[idx])
@@ -923,7 +969,10 @@ Be strict:
 - 4G and 5G versions of a phone are different products.
 - Every colour of a multi-colour product must match (navy/white is NOT black/white).
 - A different material (leather vs canvas) or a different named model (Fortore 23 vs TIRO 23) is "different_product".
-- 1 TB = 1024 GB = 1000 GB; treat these as the same storage."""
+- 1 TB = 1024 GB = 1000 GB; treat these as the same storage.
+- Stores name generations differently: "BRAVIA 2 II" is the BRAVIA 2M2. When model codes are shown, judge by the code.
+- For sneakers and clothing, the colour must be confirmed by the listing (title, URL, colour field or page text). If the listing does not show the source colour, it is "wrong_variant", not "exact_match".
+- Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name."""
 
         resp = await self.llm.generate_json(
             prompt,
