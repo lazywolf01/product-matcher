@@ -152,7 +152,18 @@ class SerperSearchClient:
         if self.settings.serper_api_key and not self._serper_dead:
             hits, ok = await self._serper_search(query, num)
             if ok:
-                return hits
+                # Google now hides many store links behind encrypted "google.com/goto?url=..." redirects
+                # that cannot be resolved. Keep the real links, and when too few remain, add Firecrawl's
+                # results for the same query.
+                real = [h for h in hits if "google.com/goto" not in h.url]
+                if len(real) >= 3 or not self.settings.firecrawl_api_key:
+                    return real
+                more, more_ok = await self._firecrawl_search(query, num)
+                seen = {h.url for h in real}
+                merged = real + [h for h in (more if more_ok else []) if h.url not in seen]
+                for i, h in enumerate(merged, start=1):
+                    h.position = i
+                return merged
         if self.settings.firecrawl_api_key:
             hits, ok = await self._firecrawl_search(query, num)
             if ok:
