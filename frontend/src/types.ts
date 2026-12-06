@@ -35,6 +35,7 @@ export interface PlatformResult {
   candidates_checked: number;
   providers_used: string[];
   warning?: string | null;
+  also_listed?: string[];
 }
 
 export interface MatchResponse {

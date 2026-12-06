@@ -117,7 +117,7 @@ class LLMClient:
     ) -> Optional[dict[str, Any]]:
         parts: list[dict[str, Any]] = [{"text": prompt}]
         # Label every image ("Image #2:") so a failed download doesn't shift the numbering the prompt uses
-        fetched_all = await asyncio.gather(*(self._fetch_image_b64(u) for u in image_urls[:5]))
+        fetched_all = await asyncio.gather(*(self._fetch_image_b64(u) for u in image_urls[:9]))
         for num, fetched in enumerate(fetched_all, start=1):
             if fetched:
                 mime, b64 = fetched
@@ -129,7 +129,7 @@ class LLMClient:
         body: dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
-                "temperature": 0.1,
+                "temperature": 0.0,
                 "responseMimeType": "application/json",
             },
         }
@@ -205,7 +205,7 @@ class LLMClient:
 
         body = {
             "model": self.settings.openai_model,
-            "temperature": 0.1,
+            "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": messages,
         }

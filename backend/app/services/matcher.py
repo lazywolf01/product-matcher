@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+from pathlib import Path
 import json
 import logging
 import random
@@ -43,6 +45,7 @@ from app.services.search import (
 
 
 logger = logging.getLogger("matcher")
+_CODE_HASH = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:10]
 RETRY_DELAY_SECONDS = 1.5
 
 PLATFORM_DISPLAY_NAMES = {
@@ -561,18 +564,8 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Listing is not the 5G model ({cand.title[:60]}).",
                 brand_match=True,
             )
-        # Colour is part of the phone variant the reviewers check, by exact colour NAME:
-        # vivo "Rose Red" is not "Blush Red" even though both are red.
-        cand_colour = cand.colour or extract_colour_from_text(cand.title)
-        if source.colour and cand_colour and not _phone_colour_names_match(source.colour, cand_colour):
-            return MatchVerdict(
-                verdict="wrong_variant",
-                confidence=0.85,
-                reason=f"Colour mismatch ({cand_colour} vs {source.colour}).",
-                brand_match=True,
-                model_match=True,
-                attribute_match=False,
-            )
+        # Assignment: phones must match brand, model, RAM and storage. Colour may differ
+        # (a same-colour listing is still preferred when ranking accepted listings).
         src_storage = normalize_storage_gb(source.storage_gb)
         cand_storage = normalize_storage_gb(cand.storage_gb)
         if source.ram_gb and cand.ram_gb and source.ram_gb != cand.ram_gb:
@@ -780,10 +773,33 @@ class ProductMatcherService:
         fetcher: HybridFetcher,
         search: SerperSearchClient,
         llm: LLMClient,
+        cache: Optional[Any] = None,
     ) -> None:
         self.fetcher = fetcher
         self.search = search
         self.llm = llm
+        # Remembers each Gemini verdict (Amazon product x store listing) so re-runs give the same answer
+        # and spend no quota; the key includes a hash of this file, so any rule/prompt change starts fresh.
+        self.cache = cache
+
+    def _verdict_key(self, source: CanonicalProduct, cand: CandidatePage) -> str:
+        return f"verdict:{_CODE_HASH}:{source.asin or source.source_url}:{cand.url.split('&lid')[0]}"
+
+    def _cached_verdict(self, source: CanonicalProduct, cand: CandidatePage) -> Optional[MatchVerdict]:
+        if not self.cache:
+            return None
+        try:
+            data = self.cache.get(self._verdict_key(source, cand))
+            return MatchVerdict(**data) if data else None
+        except Exception:
+            return None
+
+    def _store_verdict(self, source: CanonicalProduct, cand: CandidatePage, verdict: MatchVerdict) -> None:
+        if self.cache:
+            try:
+                self.cache.set(self._verdict_key(source, cand), verdict.model_dump(), ttl_seconds=86400)
+            except Exception:
+                pass
 
     async def match_platform(self, source: CanonicalProduct, platform: Platform) -> PlatformResult:
         """Match one store, and attach how every candidate listing was judged (for debugging misses)."""
@@ -935,6 +951,14 @@ class ProductMatcherService:
             return (same_colour, similarity, seen, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
+        # Stores often list one product several times (Flipkart had 3 identical Converse listings):
+        # show the others too, in rank order, so no valid listing is hidden.
+        also_listed: list[str] = []
+        best_base = best_cand.url.split("?")[0]
+        for c, _ in sorted(exact_matches, key=_rank, reverse=True):
+            base = c.url.split("?")[0]
+            if base != best_base and c.url not in also_listed and all(base != u.split("?")[0] for u in also_listed):
+                also_listed.append(c.url.split("&lid")[0])
         final_status = best_cand.availability or StockStatus.IN_STOCK
         warning = None
         if best_cand.availability is None:
@@ -954,6 +978,7 @@ class ProductMatcherService:
             candidates_checked=len(candidates),
             providers_used=providers_used,
             warning=warning,
+            also_listed=also_listed[:3],
         )
 
     async def _direct_store_search(
@@ -1058,11 +1083,24 @@ class ProductMatcherService:
 
         verdicts: dict[int, MatchVerdict] = {}
         if surviving:
-            verdicts = await self._verify_batch_with_llm(source, surviving)
-            missing = [(i, c) for i, c in surviving if i not in verdicts]
-            if missing and verdicts and self.llm.is_configured:
-                # Gemini sometimes drops candidates from a big batch; ask again for just those.
-                verdicts.update(await self._verify_batch_with_llm(source, missing))
+            verdicts = {}
+            to_ask = []
+            for idx, cand in surviving:
+                cached = self._cached_verdict(source, cand)
+                if cached is not None:
+                    verdicts[idx] = cached
+                else:
+                    to_ask.append((idx, cand))
+            if to_ask:
+                fresh = await self._verify_batch_with_llm(source, to_ask)
+                missing = [(i, c) for i, c in to_ask if i not in fresh]
+                if missing and fresh and self.llm.is_configured:
+                    # Gemini sometimes drops candidates from a big batch; ask again for just those.
+                    fresh.update(await self._verify_batch_with_llm(source, missing))
+                for idx, cand in to_ask:
+                    if idx in fresh:
+                        self._store_verdict(source, cand, fresh[idx])
+                verdicts.update(fresh)
             for idx, cand in surviving:
                 if idx in verdicts:
                     _record(cand, "ai", verdicts[idx])
@@ -1105,7 +1143,7 @@ class ProductMatcherService:
 
         for idx, cand in surviving:
             image_note = "none"
-            if use_images and cand.image_url and len(image_urls) < 5:
+            if use_images and cand.image_url and len(image_urls) < 9:
                 image_urls.append(cand.image_url)
                 image_note = f"image #{len(image_urls)} (image #1 is the Amazon source)"
             cand_blocks.append(
@@ -1149,7 +1187,7 @@ Return JSON with key "verdicts" mapping string candidate index (e.g. "0") to:
   "attribute_match": true/false
 }}
 Be strict. The brand and model must match, plus ONLY these attributes for the category:
-  Smartphones: RAM, storage and colour name ("Rose Red" is NOT "Blush Red"; a 5G phone's listing must say 5G).
+  Smartphones: RAM and storage. Colour may differ: the same phone in another colour IS "exact_match". A 5G phone's listing must say 5G.
   Televisions: screen size.  Sneakers: colour.  T-shirts, polos and jerseys: colour.
 - Reject accessories (phone cases, covers, tempered glass, remotes, wall mounts) as "different_product".
 - If the model matches but a required attribute above is different, mark "wrong_variant", NEVER "exact_match".

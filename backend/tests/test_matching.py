@@ -349,7 +349,7 @@ def test_guardrails_from_review():
     redmi = _src("REDMI A7 Pro 5G (Black, 4GB RAM, 64GB)", Category.SMARTPHONES, "A7 Pro 5G",
                  brand="Redmi", ram_gb=4, storage_gb=64, colour="Black")
     assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 4G (4GB RAM, 64GB, Black)", brand="Redmi")).verdict == "different_product"
-    assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 5G (Orange, 64 GB) (4 GB RAM)", brand="Redmi", colour="Orange")) is not None
+    assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 5G (Orange, 64 GB) (4 GB RAM)", brand="Redmi", colour="Orange")) is None  # assignment: phone colour may differ
     assert apply_hard_guardrails(redmi, _cand("REDMI A7 Pro 5G (Black, 64 GB) (4 GB RAM)", brand="Redmi", colour="Black")) is None
 
     iphone = _src("Apple iPhone 18 Pro (1 TB) - Black", Category.SMARTPHONES, "iPhone 18 Pro", brand="Apple", storage_gb=1000)
@@ -388,7 +388,7 @@ def test_phone_colour_names_and_5g_from_20_link_run():
     )
     rose = _cand("Buy vivo Y31 5G (6GB RAM, 128GB, Rose Red) Online - Croma", brand="vivo", colour="Rose Red")
     rose.ram_gb, rose.storage_gb = 6, 128
-    assert apply_hard_guardrails(vivo, rose) is not None
+    assert apply_hard_guardrails(vivo, rose) is None  # assignment: phone colour may differ
     redmi = CanonicalProduct(
         source_url="https://www.amazon.in/dp/B0GS5SM6JR", platform_source="amazon", title="REDMI A7 Pro 5G (Black, 4GB RAM, 64GB Storage)",
         brand="Redmi", model_name="A7 Pro 5G", category=Category.SMARTPHONES, ram_gb=4, storage_gb=64, colour="Black",

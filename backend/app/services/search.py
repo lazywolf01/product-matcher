@@ -116,8 +116,10 @@ def build_store_search_url(platform: Platform, query_text: str) -> str:
 
 
 class SerperSearchClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, cache=None) -> None:
         self.settings = settings
+        # Search results are kept for a day: the same query gives the same listings on a re-run
+        self.cache = cache
 
         # Firecrawl allows few concurrent requests per key; keep searches from flooding it.
         self._firecrawl_sem = asyncio.Semaphore(2)
@@ -129,7 +131,24 @@ class SerperSearchClient:
         return bool(self.settings.serper_api_key or self.settings.firecrawl_api_key)
 
     async def search_raw(self, query: str, num: int = 8) -> list[SearchHit]:
-        """Google results via Serper; Firecrawl search when Serper is missing or failing."""
+        """Google results via Serper; Firecrawl search when Serper is missing or failing. Cached for a day."""
+        key = f"search:v1:{num}:{query}"
+        if self.cache:
+            try:
+                cached = self.cache.get(key)
+                if cached:
+                    return [SearchHit(**h) for h in cached["hits"]]
+            except Exception:
+                pass
+        hits = await self._search_uncached(query, num)
+        if hits and self.cache:
+            try:
+                self.cache.set(key, {"hits": [h.__dict__ for h in hits]}, ttl_seconds=86400)
+            except Exception:
+                pass
+        return hits
+
+    async def _search_uncached(self, query: str, num: int) -> list[SearchHit]:
         if self.settings.serper_api_key and not self._serper_dead:
             hits, ok = await self._serper_search(query, num)
             if ok:

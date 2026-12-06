@@ -124,6 +124,8 @@ class PlatformResult(BaseModel):
     providers_used: list[str] = Field(default_factory=list)
     warning: Optional[str] = None
     checked: list[CandidateLog] = Field(default_factory=list)
+    # Other listings of the same product on this store that also passed every check
+    also_listed: list[str] = Field(default_factory=list)
 
 
 class MatchResponse(BaseModel):

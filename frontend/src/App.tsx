@@ -118,6 +118,16 @@ function StatusCard({ result }: { result: PlatformResult }) {
             </a>
           )}
         </div>
+        {result.also_listed && result.also_listed.length > 0 && (
+          <p className="mt-3 text-xs text-[#4b5563]">
+            Also listed at:{' '}
+            {result.also_listed.map((url, i) => (
+              <a key={url} href={url} target="_blank" rel="noopener noreferrer" className="underline break-all">
+                {i > 0 ? ', ' : ''}listing {i + 2}
+              </a>
+            ))}
+          </p>
+        )}
         {result.warning && (
           <p className="mt-3 flex items-center gap-1.5 text-xs text-amber-800">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -187,6 +197,16 @@ function StatusCard({ result }: { result: PlatformResult }) {
             </a>
           )}
         </div>
+        {result.also_listed && result.also_listed.length > 0 && (
+          <p className="mt-3 text-xs text-amber-900/80">
+            Also listed at:{' '}
+            {result.also_listed.map((url, i) => (
+              <a key={url} href={url} target="_blank" rel="noopener noreferrer" className="underline break-all">
+                {i > 0 ? ', ' : ''}listing {i + 2}
+              </a>
+            ))}
+          </p>
+        )}
       </div>
     )
   }

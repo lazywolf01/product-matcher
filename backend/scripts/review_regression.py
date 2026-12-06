@@ -146,7 +146,7 @@ def build_cases() -> list[Case]:
     cases.append(Case("REDMI A7 Pro 5G", redmi, Platform.FLIPKART,
                       [SearchHit(u, "REDMI A7 Pro 5G (Orange, 64 GB) (4 GB RAM)")],
                       {u: page("REDMI A7 Pro 5G (Orange, 64 GB) (4 GB RAM)", "Redmi", colour="Orange")},
-                      "not_listed", note="orange accepted for black"))
+                      "in_stock", note="other colour, same RAM/storage: a match per the assignment"))
 
     # 3. Sony K-55S25BM2 vs K-55S25M2
     sony = src("Sony BRAVIA 2M2 139 cm (55 inches) 4K Ultra HD Smart LED Google TV K-55S25BM2",

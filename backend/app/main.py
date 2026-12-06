@@ -42,9 +42,9 @@ app.add_middleware(
 cache = ResponseCache(settings.cache_db_path, ttl_seconds=settings.cache_ttl_seconds)
 fetcher = HybridFetcher(settings)
 llm = LLMClient(settings)
-search_client = SerperSearchClient(settings)
+search_client = SerperSearchClient(settings, cache=cache)
 amazon_extractor = AmazonExtractor(fetcher=fetcher, llm=llm, search=search_client)
-matcher_service = ProductMatcherService(fetcher=fetcher, search=search_client, llm=llm)
+matcher_service = ProductMatcherService(fetcher=fetcher, search=search_client, llm=llm, cache=cache)
 
 
 @app.get("/api/health")
