@@ -457,7 +457,10 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
         _norm_code(cand.model_code) == src_code_n
         or src_code_n in _norm_code(f"{cand.title} {cand.url} {(cand.raw_text or '')[:60000]}")
     )
-    if distinct and not code_confirmed and not _is_generic_title(source, cand):
+    # TVs with a known model code are judged by the code rules and the AI instead: store names differ
+    # too much ("Xiaomi Smartchoice F Series" is "XIAOMI Fire Tv ... L32MB-FIN" on Flipkart).
+    tv_with_code = source.category == Category.TELEVISIONS and len(src_code_n) >= 5
+    if distinct and not code_confirmed and not tv_with_code and not _is_generic_title(source, cand):
         hay = " ".join(
             re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''} {cand.collection_name or ''}".lower())
         )
@@ -918,7 +921,7 @@ class ProductMatcherService:
             similarity = round(len(src_words & cand_words) / max(1, len(src_words | cand_words)), 2)
             # A listing that shows up several times (several variants accepted) is the main listing
             seen = base_counts.get(cand.url.split("?")[0], 1)
-            return (same_colour, similarity, seen, stock_score, v.confidence)
+            return (same_colour, seen, similarity, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
         final_status = best_cand.availability or StockStatus.IN_STOCK
