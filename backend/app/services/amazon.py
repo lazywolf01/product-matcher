@@ -1,3 +1,4 @@
+import asyncio
 import re
 from typing import Any, Optional
 from bs4 import BeautifulSoup
@@ -256,6 +257,13 @@ class AmazonExtractor:
 
         fetch_res = await self.fetcher.fetch(resolved_url)
         parsed = _parse_amazon_html(fetch_res.html, fetch_res.markdown, fetch_res.final_url)
+        for wait in (3.0, 8.0):
+            if parsed["title"]:
+                break
+            # Amazon / the scraper sometimes refuses a burst; retry before giving up
+            await asyncio.sleep(wait)
+            fetch_res = await self.fetcher.fetch(resolved_url, prefer_js=True)
+            parsed = _parse_amazon_html(fetch_res.html, fetch_res.markdown, fetch_res.final_url)
         provider = fetch_res.provider
 
         # Fallback to Serper snippet by ASIN if Amazon blocked or title wasn't found

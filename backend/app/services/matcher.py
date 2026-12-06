@@ -325,6 +325,19 @@ TITLE_FILLER_WORDS = {"self", "design", "pack", "lounge", "casuals", "relaxed", 
                       "pure", "soft", "collar", "full", "short", "basic", "style"}
 
 
+def _gender(text: str) -> Optional[str]:
+    lower = text.lower()
+    if re.search(r"\bunisex\b", lower):
+        return "unisex"
+    women = bool(re.search(r"\b(women|womens|women's|ladies|girls)\b", lower))
+    men = bool(re.search(r"\b(men|mens|men's|boys)\b", lower))
+    if women and not men:
+        return "women"
+    if men and not women:
+        return "men"
+    return None
+
+
 def _phone_colour_names_match(src: str, cand: str) -> bool:
     """Phone colours are marketing names: all words of one name must appear in the other
     ("Black" ~ "Stealth Black" ok; "Blush Red" vs "Rose Red" not ok)."""
@@ -360,7 +373,7 @@ def _conflicting_model_codes(source: CanonicalProduct, cand: CandidatePage) -> O
         codes.append(cand.model_code)
     # Also read the page text: store titles often omit the code (Flipkart "SONY BRAVIA 2M2 139 cm ...")
     codes += re.findall(
-        r"\b[A-Za-z0-9][A-Za-z0-9\-/]{4,}[A-Za-z0-9]\b", f"{cand.title} {cand.url} {(cand.raw_text or '')[:20000]}"
+        r"\b[A-Za-z0-9][A-Za-z0-9\-/]{4,}[A-Za-z0-9]\b", f"{cand.title} {cand.url} {(cand.raw_text or '')[:60000]}"
     )
     family = []
     for raw in codes:
@@ -388,7 +401,12 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     if distinct and not _is_generic_title(source, cand):
         hay = " ".join(re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''}".lower()))
         # Prefix match: "NU87" is in "NU870B", "2M2" in "2M2 Series"
-        found = sum(1 for t in distinct if re.search(rf"\b{re.escape(t)}", hay))
+        # "NU87" may continue with digits ("NU870B"), but "Y31" must not match "Y31t" (a different phone)
+        found = sum(
+            1
+            for t in distinct
+            if re.search(rf"\b{re.escape(t)}\b", hay) or (t[-1].isdigit() and re.search(rf"\b{re.escape(t)}\d", hay))
+        )
         if found * 2 < len(distinct):
             return MatchVerdict(
                 verdict="different_product",
@@ -518,6 +536,16 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     model_match=True,
                     attribute_match=False,
                 )
+        # Gender: a women's listing is not the men's product (and vice versa); unisex matches both
+        src_g = _gender(f"{source.title} {source.model_name}")
+        cand_g = _gender(f"{cand.title} {cand.url.replace('-', ' ')}")
+        if src_g and cand_g and src_g != cand_g and "unisex" not in (src_g, cand_g):
+            return MatchVerdict(
+                verdict="different_product",
+                confidence=0.85,
+                reason=f"Listing is for {cand_g}, source is for {src_g} ({cand.title[:50]}).",
+                brand_match=True,
+            )
         # Sub-models: "Chuck Taylor All Star Lift / Malden Street / Move" are not the plain shoe
         if source.category == Category.SNEAKERS:
             src_words = set(re.findall(r"[a-z]+", f"{source.title} {source.model_name}".lower()))
@@ -681,11 +709,26 @@ class ProductMatcherService:
             f"site:{platform.value}.com {source.brand} {source.model_name}"
         ]
 
+        # Short, deterministic query as well: Amazon's long titles ("Xiaomi Smartchoice F Series ...")
+        # often miss the store listing that a plain "brand + model + key spec" query finds.
+        short_model = " ".join(re.findall(r"[A-Za-z0-9.]+", source.model_name)[:5])
+        spec = ""
+        if source.category == Category.TELEVISIONS and source.screen_size_inches:
+            spec = f"{int(source.screen_size_inches)} inch"
+        elif source.category == Category.SMARTPHONES and source.storage_gb:
+            st = normalize_storage_gb(source.storage_gb)
+            spec = "1 TB" if st and st >= 1000 else f"{st} GB"
+        elif source.colour:
+            spec = (colour_families(source.colour) and " ".join(sorted(colour_families(source.colour)))) or ""
+        simple_q = f"site:{platform.value}.com {source.brand} {short_model} {spec}".strip()
+        if simple_q not in queries:
+            queries = [queries[0], simple_q, *queries[1:]]
+
         exclude_acc = source.category in (Category.SMARTPHONES, Category.TELEVISIONS)
         hits = await self.search.search_platform(
             platform,
             queries,
-            max_candidates=4,
+            max_candidates=8,
             exclude_accessories=exclude_acc,
         )
         # Always also search the store itself and merge its top results with the web search results:

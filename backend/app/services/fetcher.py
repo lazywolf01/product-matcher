@@ -261,7 +261,8 @@ class HybridFetcher:
         }
         payload = {
             "url": url,
-            "formats": ["html", "markdown"],
+            # rawHtml keeps <script> tags: Myntra pdpData (colour) and JSON-LD Product live there
+            "formats": ["rawHtml", "markdown"],
             "onlyMainContent": False,
             "waitFor": 2000 if prefer_js else 800,
             "location": {"country": "IN", "languages": ["en-IN", "en"]},
@@ -291,7 +292,7 @@ class HybridFetcher:
                     )
                 data = resp.json()
                 inner = data.get("data") or {}
-                html = inner.get("html") or inner.get("rawHtml") or ""
+                html = inner.get("rawHtml") or inner.get("html") or ""
                 markdown = inner.get("markdown") or ""
                 meta = inner.get("metadata") or {}
                 final_url = meta.get("sourceURL") or meta.get("url") or url

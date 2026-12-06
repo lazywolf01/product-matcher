@@ -67,6 +67,19 @@ BRAND_ALIASES: dict[str, str] = {
 }
 
 COLOUR_FAMILIES: dict[str, str] = {
+    # Brand colour codes used in Amazon titles (adidas FTWWHT/CBLACK..., Nike LT/SMK...)
+    "ftwwht": "white",
+    "ftwr white": "white",
+    "cloud white": "white",
+    "cblack": "black",
+    "iceblu": "blue",
+    "seblbu": "blue",
+    "dkblue": "blue",
+    "cognac": "brown",
+    "smk gry": "grey",
+    "smokey": "grey",
+    "smoke": "grey",
+    "platinum": "grey",
     "black": "black",
     "core black": "black",
     "jet black": "black",
