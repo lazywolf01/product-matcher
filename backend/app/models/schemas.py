@@ -79,6 +79,10 @@ class CandidatePage(BaseModel):
     availability: Optional[StockStatus] = None
     availability_signals: list[str] = Field(default_factory=list)
     raw_text: str = ""
+    # Store's own model/collection name (Myntra "Collection Name": "Court Vision Alta")
+    collection_name: Optional[str] = None
+    # Other colours of the same product on the store: [{"label": "Maroon", "url": "https://..."}]
+    colour_variants: list[dict[str, str]] = Field(default_factory=list)
     fetch_provider: str = "unknown"
     fetch_error: Optional[str] = None
     # Filled in during matching: who judged this listing ("rule", "ai", "heuristic", "blocked") and why

@@ -3,6 +3,7 @@ import json
 import logging
 import random
 import re
+from urllib.parse import urljoin
 from typing import Any, Optional
 from bs4 import BeautifulSoup
 
@@ -95,6 +96,8 @@ def parse_candidate_page(
     image_url = None
     colour = None
     model_code = None
+    collection_name: Optional[str] = None
+    colour_variants: list[dict[str, str]] = []
     specs_text_parts: list[str] = []
     availability, signals = detect_stock_from_page(html, markdown, json_ld)
 
@@ -139,6 +142,15 @@ def parse_candidate_page(
             if best_myntra_title:
                 title = best_myntra_title
             colour = pdp.get("baseColour") or colour
+            attrs = pdp.get("articleAttributes") if isinstance(pdp.get("articleAttributes"), dict) else {}
+            collection_name = attrs.get("Collection Name") or attrs.get("Model Name") or None
+            if collection_name in ("NA", ""):
+                collection_name = None
+            for v in pdp.get("colours") or []:
+                if isinstance(v, dict) and v.get("url"):
+                    colour_variants.append(
+                        {"label": str(v.get("label") or ""), "url": urljoin("https://www.myntra.com/", str(v["url"]))}
+                    )
             p_price = (pdp.get("price") or {}).get("discounted") or (pdp.get("price") or {}).get("mrp")
             if p_price:
                 price = _format_inr(p_price)
@@ -284,6 +296,8 @@ def parse_candidate_page(
         availability=availability,
         availability_signals=signals,
         raw_text=combined_text[:3500],
+        collection_name=collection_name,
+        colour_variants=colour_variants,
         fetch_provider=provider,
         fetch_error=error,
     )
@@ -444,7 +458,9 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
         or src_code_n in _norm_code(f"{cand.title} {cand.url} {(cand.raw_text or '')[:60000]}")
     )
     if distinct and not code_confirmed and not _is_generic_title(source, cand):
-        hay = " ".join(re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''}".lower()))
+        hay = " ".join(
+            re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''} {cand.collection_name or ''}".lower())
+        )
         # Prefix match: "NU87" is in "NU870B", "2M2" in "2M2 Series"
         # "NU87" may continue with digits ("NU870B"), but "Y31" must not match "Y31t" (a different phone)
         found = sum(
@@ -611,8 +627,15 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Listing is for {cand_g}, source is for {src_g} ({cand.title[:50]}).",
                 brand_match=True,
             )
-        # Sub-models: "Chuck Taylor All Star Lift / Malden Street / Move" are not the plain shoe
-        if source.category == Category.SNEAKERS:
+        # Sub-models: "Chuck Taylor All Star Lift / Malden Street / Move" are not the plain shoe.
+        # Exception: the store confirms the exact model in its own data (Myntra "Collection Name") and its
+        # title is a generic "Nike Women Leather Sneakers": there "leather" describes the model, not a sub-model.
+        collection_confirms = bool(
+            cand.collection_name
+            and _norm_code(cand.collection_name) == _norm_code(source.model_name)
+            and _norm_code(source.model_name) not in _norm_code(cand.title)
+        )
+        if source.category == Category.SNEAKERS and not collection_confirms:
             src_words = set(re.findall(r"[a-z]+", f"{source.title} {source.model_name}".lower()))
             cand_words = set(re.findall(r"[a-z]+", f"{cand.title} {cand.url.replace('-', ' ')}".lower()))
             extra = sorted((cand_words & SNEAKER_SUBMODEL_WORDS) - src_words)
@@ -822,6 +845,27 @@ class ProductMatcherService:
         candidates, providers_used, exact_matches, rejected_notes, unverified = await self._evaluate_hits(
             source, platform, hits, log
         )
+
+        # Right model, wrong colour: the store page links its other colours (Myntra "colours").
+        # Open the siblings whose colour matches the source and judge those too.
+        if not exact_matches and source.colour and source.category in (Category.SNEAKERS, Category.APPAREL):
+            seen_urls = {c.url.split("?")[0] for c in candidates}
+            sibling_hits: list[SearchHit] = []
+            for cand in candidates:
+                if cand.verdict != "wrong_variant":
+                    continue
+                for variant in cand.colour_variants:
+                    url = variant.get("url", "")
+                    if url and url.split("?")[0] not in seen_urls and colours_compatible(source.colour, variant.get("label")):
+                        seen_urls.add(url.split("?")[0])
+                        sibling_hits.append(SearchHit(url=url, title=f"{cand.title} ({variant.get('label')})", snippet="Colour variant"))
+            if sibling_hits:
+                c2, p2, m2, r2, u2 = await self._evaluate_hits(source, platform, sibling_hits[:4], log)
+                candidates.extend(c2)
+                providers_used = sorted(set(providers_used) | set(p2))
+                exact_matches.extend(m2)
+                rejected_notes.extend(r2)
+                unverified.extend(u2)
 
         if not exact_matches and unverified:
             # Some listings that might be the product could not be opened. Saying "Not listed"
