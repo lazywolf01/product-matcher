@@ -640,7 +640,9 @@ def _heuristic_verdict(source: CanonicalProduct, cand: CandidatePage) -> MatchVe
 
     # Model code exact match is strong ONLY when brand & required category attributes also align
     if source.model_code and len(source.model_code) >= 5:
-        if source.model_code.lower() in cand.raw_text.lower():
+        # The code must be the listing's OWN (title, URL or spec field), not a "similar products" mention
+        own_text = _norm_code(f"{cand.title} {cand.url} {cand.model_code or ''}")
+        if _norm_code(source.model_code) in own_text:
             if attr_ok:
                 return MatchVerdict(
                     verdict="exact_match",
