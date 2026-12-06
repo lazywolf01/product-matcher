@@ -1,6 +1,6 @@
 from functools import lru_cache
 from typing import Any, Literal
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,8 +18,15 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
 
     serper_api_key: str = ""
-    firecrawl_api_key: str = ""
-    scraperapi_key: str = ""
+    firecrawl_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("FIRECRAWL_API_KEY", "FIRECRAWL_KEY", "firecrawl_api_key"),
+    )
+    # Accept common spellings of the env var name (SCRAPERAPI_KEY is the documented one)
+    scraperapi_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("SCRAPERAPI_KEY", "SCRAPER_API_KEY", "SCRAPERAPI_API_KEY", "scraperapi_key"),
+    )
     scraper_priority: Literal["auto", "firecrawl_first", "scraperapi_first", "direct_only"] = "auto"
 
     enable_playwright: bool = False
