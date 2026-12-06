@@ -253,9 +253,17 @@ def parse_candidate_page(
 
     if not model_code:
         mc_m = re.search(
-            r"(?:Model Number|Model Name|Model ID|Style Code)\s*[:|\-\t]+\s*([A-Z0-9][A-Z0-9\-/]{3,24})",
+            r"(?:Model Number|Model Name|Model ID|Style Code)[\s:|*\-]+((?=[A-Z0-9\-/]*\d)[A-Z0-9][A-Z0-9\-/]{3,24})\b",
             full_search_text,
             re.I,
+        )
+        if mc_m:
+            model_code = mc_m.group(1).strip()
+    if not model_code and soup is not None:
+        # Flipkart's spec table: <div>Model Name</div><div>K-55S25M2</div>
+        page_text = soup.get_text(" ", strip=True)
+        mc_m = re.search(
+            r"Model (?:Number|Name)\s+((?=[A-Z0-9\-/]*\d)[A-Z0-9][A-Z0-9\-/]{3,24})\b", page_text
         )
         if mc_m:
             model_code = mc_m.group(1).strip()
@@ -414,6 +422,26 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Different model ({cand.title[:70]}).",
                 brand_match=True,
             )
+
+    # The listing's own spec table ("Model Name  K-55S25M2") is the truth; the rest of the page
+    # also lists related models, so read this field first and compare strictly.
+    if source.category == Category.TELEVISIONS and len(_norm_code(source.model_code)) >= 5:
+        spec_raw = cand.model_code
+        if not spec_raw:
+            m_spec = re.search(r"Model (?:Name|Number)[\s:|*]*((?=[A-Z0-9\-/]*\d)[A-Z0-9][A-Z0-9\-/]{4,})", cand.raw_text or "")
+            spec_raw = m_spec.group(1) if m_spec else None
+        if spec_raw:
+            spec_code = _norm_code(spec_raw)
+            src_code = _norm_code(source.model_code)
+            if spec_code[:4] == src_code[:4] and spec_code != src_code and not (
+                src_code.startswith(spec_code) and len(spec_code) < len(src_code) - 1
+            ):
+                return MatchVerdict(
+                    verdict="different_product",
+                    confidence=0.95,
+                    reason=f"Different model code on the listing ({spec_raw} vs {source.model_code}).",
+                    brand_match=True,
+                )
 
     # Model code: a different code from the same family is a different product
     if source.category in (Category.SMARTPHONES, Category.TELEVISIONS):
@@ -802,12 +830,22 @@ class ProductMatcherService:
                 warning=warning,
             )
 
-        def _rank(pair: tuple[CandidatePage, MatchVerdict]) -> tuple[int, float]:
+        src_words = set(re.findall(r"[a-z0-9]+", source.title.lower()))
+        base_counts: dict[str, int] = {}
+        for c, _ in exact_matches:
+            base = c.url.split("?")[0]
+            base_counts[base] = base_counts.get(base, 0) + 1
+
+        def _rank(pair: tuple[CandidatePage, MatchVerdict]) -> tuple:
             cand, v = pair
             stock_score = 2 if cand.availability == StockStatus.IN_STOCK else (1 if cand.availability is None else 0)
-            # Phones may differ in colour, but prefer the same colour when the store has it
             same_colour = 1 if colours_compatible(source.colour, cand.colour or cand.title) else 0
-            return (same_colour, stock_score, v.confidence)
+            # Closest title to Amazon's wins ("teamLIGA Men's Regular Fit Football Jersey" over a "Striped" one)
+            cand_words = set(re.findall(r"[a-z0-9]+", f"{cand.title} {cand.url.split('?')[0].replace('-', ' ')}".lower()))
+            similarity = round(len(src_words & cand_words) / max(1, len(src_words | cand_words)), 2)
+            # A listing that shows up several times (several variants accepted) is the main listing
+            seen = base_counts.get(cand.url.split("?")[0], 1)
+            return (same_colour, similarity, seen, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
         final_status = best_cand.availability or StockStatus.IN_STOCK
