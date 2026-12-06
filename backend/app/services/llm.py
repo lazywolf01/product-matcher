@@ -116,11 +116,15 @@ class LLMClient:
         image_urls: list[str],
     ) -> Optional[dict[str, Any]]:
         parts: list[dict[str, Any]] = [{"text": prompt}]
-        for img_url in image_urls[:3]:
-            fetched = await self._fetch_image_b64(img_url)
+        # Label every image ("Image #2:") so a failed download doesn't shift the numbering the prompt uses
+        fetched_all = await asyncio.gather(*(self._fetch_image_b64(u) for u in image_urls[:9]))
+        for num, fetched in enumerate(fetched_all, start=1):
             if fetched:
                 mime, b64 = fetched
+                parts.append({"text": f"Image #{num}:"})
                 parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+            else:
+                parts.append({"text": f"Image #{num}: (could not be loaded)"})
 
         body: dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],

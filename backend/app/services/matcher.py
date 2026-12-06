@@ -1090,13 +1090,17 @@ class ProductMatcherService:
             image_urls.append(source.image_url)
 
         for idx, cand in surviving:
-            if use_images and cand.image_url and len(image_urls) < 3:
+            image_note = "none"
+            if use_images and cand.image_url and len(image_urls) < 9:
                 image_urls.append(cand.image_url)
+                image_note = f"image #{len(image_urls)} (image #1 is the Amazon source)"
             cand_blocks.append(
                 f"""Candidate #{idx}:
 URL: {cand.url}
 Title: {cand.title}
 Detected Brand: {cand.brand}
+Store's model/collection name: {cand.collection_name}
+Image: {image_note}
 Model Code: {cand.model_code}
 RAM/Storage: {cand.ram_gb}GB / {cand.storage_gb}GB
 Screen Size: {cand.screen_size_inches}"
@@ -1144,6 +1148,8 @@ Be strict. The brand and model must match, plus ONLY these attributes for the ca
 - A shortened code that is the start of the source code (page shows "K-55S25", source is K-55S25BM2) is NOT a conflict; judge by the name/year then. Only a different full code (K-55S25M2 vs K-55S25BM2) is a conflict.
 - For sneakers and clothing, the colour must be confirmed by the listing (title, URL, colour field or page text). If the listing does not show the source colour, it is "wrong_variant", not "exact_match".
 - Stores often give a simpler colour name. If the listing's colour is one of the source colours ("Grey" for "GREY MIST/RACER BLUE-BLACK"), and nothing on the listing contradicts the source colourway, treat the colour as confirmed.
+- When images are given, compare each candidate's image with image #1 (the Amazon source): the colourway must look the same. A plain white shoe is NOT a cognac/brown-accented one even if both are "white" in text.
+- "Store's model/collection name" is the store's own model field: if it equals the source model, the model is confirmed even when the title is generic.
 - Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name."""
 
         resp = await self.llm.generate_json(
