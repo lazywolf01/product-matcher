@@ -117,7 +117,7 @@ class LLMClient:
     ) -> Optional[dict[str, Any]]:
         parts: list[dict[str, Any]] = [{"text": prompt}]
         # Label every image ("Image #2:") so a failed download doesn't shift the numbering the prompt uses
-        fetched_all = await asyncio.gather(*(self._fetch_image_b64(u) for u in image_urls[:9]))
+        fetched_all = await asyncio.gather(*(self._fetch_image_b64(u) for u in image_urls[:5]))
         for num, fetched in enumerate(fetched_all, start=1):
             if fetched:
                 mime, b64 = fetched
@@ -146,27 +146,36 @@ class LLMClient:
                     if m and m not in candidates and m not in self._dead_models:
                         candidates.append(m)
 
-                for model in candidates[:6]:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                    for attempt in range(2):
-                        resp = await client.post(url, headers=headers, json=body)
-                        if resp.status_code in (429, 500, 503) and attempt == 0:
-                            await asyncio.sleep(2.0)  # rate limit / overloaded: one short retry
+                # When every model is rate-limited (per-minute quota), wait for the quota window and go again
+                # instead of handing the verdicts to the much weaker keyword fallback.
+                for round_no in range(3):
+                    all_rate_limited = True
+                    for model in candidates[:6]:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                        for attempt in range(2):
+                            resp = await client.post(url, headers=headers, json=body)
+                            if resp.status_code in (429, 500, 503) and attempt == 0:
+                                await asyncio.sleep(2.0)  # rate limit / overloaded: one short retry
+                                continue
+                            break
+                        if resp.status_code != 429:
+                            all_rate_limited = False
+                        if resp.status_code >= 400:
+                            self._errors.append(f"{model} HTTP {resp.status_code}: {resp.text[:120]}")
+                            if resp.status_code == 404:
+                                self._dead_models.add(model)  # retired model, never try it again
+                            if resp.status_code in (401, 403):
+                                break  # bad key: no model will work
                             continue
+                        text = _response_text(resp.json())
+                        parsed = _parse_json_loose(text)
+                        if parsed is not None:
+                            self._resolved_gemini_model = model
+                            return parsed
+                        self._errors.append(f"{model}: unparseable response ({text[:80]!r})")
+                    if not all_rate_limited:
                         break
-                    if resp.status_code >= 400:
-                        self._errors.append(f"{model} HTTP {resp.status_code}: {resp.text[:120]}")
-                        if resp.status_code == 404:
-                            self._dead_models.add(model)  # retired model, never try it again
-                        if resp.status_code in (401, 403):
-                            break  # bad key: no model will work
-                        continue
-                    text = _response_text(resp.json())
-                    parsed = _parse_json_loose(text)
-                    if parsed is not None:
-                        self._resolved_gemini_model = model
-                        return parsed
-                    self._errors.append(f"{model}: unparseable response ({text[:80]!r})")
+                    await asyncio.sleep(20.0 * (round_no + 1))
         except Exception as exc:
             self._errors.append(f"Gemini request error: {type(exc).__name__}: {exc}")
         self.last_error = " | ".join(self._errors[-4:]) or "Gemini returned nothing"

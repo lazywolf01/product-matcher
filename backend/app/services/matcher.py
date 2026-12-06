@@ -630,6 +630,17 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Listing is for {cand_g}, source is for {src_g} ({cand.title[:50]}).",
                 brand_match=True,
             )
+        # Model numbers ("24/25", "TIRO 23", "Revolution 8", "3.0") must match when the listing names a model
+        if not _is_generic_title(source, cand):
+            src_nums = set(re.findall(r"\d+(?:\.\d+)?", source.model_name))
+            cand_nums = set(re.findall(r"\d+(?:\.\d+)?", f"{cand.title} {cand.url.replace('-', ' ')}"))
+            if src_nums and not src_nums <= cand_nums:
+                return MatchVerdict(
+                    verdict="different_product",
+                    confidence=0.85,
+                    reason=f"Different model number ({cand.title[:60]}).",
+                    brand_match=True,
+                )
         # Sub-models: "Chuck Taylor All Star Lift / Malden Street / Move" are not the plain shoe.
         # Exception: the store confirms the exact model in its own data (Myntra "Collection Name") and its
         # title is a generic "Nike Women Leather Sneakers": there "leather" describes the model, not a sub-model.
@@ -921,7 +932,7 @@ class ProductMatcherService:
             similarity = round(len(src_words & cand_words) / max(1, len(src_words | cand_words)), 2)
             # A listing that shows up several times (several variants accepted) is the main listing
             seen = base_counts.get(cand.url.split("?")[0], 1)
-            return (same_colour, seen, similarity, stock_score, v.confidence)
+            return (same_colour, similarity, seen, stock_score, v.confidence)
 
         best_cand, best_verdict = max(exact_matches, key=_rank)
         final_status = best_cand.availability or StockStatus.IN_STOCK
@@ -1094,7 +1105,7 @@ class ProductMatcherService:
 
         for idx, cand in surviving:
             image_note = "none"
-            if use_images and cand.image_url and len(image_urls) < 9:
+            if use_images and cand.image_url and len(image_urls) < 5:
                 image_urls.append(cand.image_url)
                 image_note = f"image #{len(image_urls)} (image #1 is the Amazon source)"
             cand_blocks.append(
