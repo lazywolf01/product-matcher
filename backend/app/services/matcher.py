@@ -406,7 +406,13 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     # Model name: the distinctive words of the model (TIRO, Revolution, Chuck Taylor, A7...) must appear.
     # Stops "Fortore 23" being accepted for "TIRO 23" because both say "23 Jersey".
     distinct = _distinctive_model_tokens(source.model_name)
-    if distinct and not _is_generic_title(source, cand):
+    # The exact model code on the listing beats any naming difference ("Smartchoice F Series" vs "Fire TV")
+    src_code_n = _norm_code(source.model_code)
+    code_confirmed = len(src_code_n) >= 5 and (
+        _norm_code(cand.model_code) == src_code_n
+        or src_code_n in _norm_code(f"{cand.title} {cand.url} {(cand.raw_text or '')[:60000]}")
+    )
+    if distinct and not code_confirmed and not _is_generic_title(source, cand):
         hay = " ".join(re.findall(r"[a-z0-9]+", f"{cand_text} {cand.model_code or ''}".lower()))
         # Prefix match: "NU87" is in "NU870B", "2M2" in "2M2 Series"
         # "NU87" may continue with digits ("NU870B"), but "Y31" must not match "Y31t" (a different phone)
@@ -1072,6 +1078,7 @@ Be strict. The brand and model must match, plus ONLY these attributes for the ca
 - Stores name generations differently: "BRAVIA 2 II" (2025 model) IS the BRAVIA 2M2; plain "BRAVIA 2" (2024 model) is a different product. When model codes are shown, judge by the code.
 - A shortened code that is the start of the source code (page shows "K-55S25", source is K-55S25BM2) is NOT a conflict; judge by the name/year then. Only a different full code (K-55S25M2 vs K-55S25BM2) is a conflict.
 - For sneakers and clothing, the colour must be confirmed by the listing (title, URL, colour field or page text). If the listing does not show the source colour, it is "wrong_variant", not "exact_match".
+- Stores often give a simpler colour name. If the listing's colour is one of the source colours ("Grey" for "GREY MIST/RACER BLUE-BLACK"), and nothing on the listing contradicts the source colourway, treat the colour as confirmed.
 - Store titles for clothing are often generic ("Solid Men Round Neck Black T-Shirt"). Judge those by brand, colour, fit and page details rather than rejecting them for lacking the model name."""
 
         resp = await self.llm.generate_json(
