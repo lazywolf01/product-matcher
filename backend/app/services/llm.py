@@ -146,7 +146,7 @@ class LLMClient:
                     if m and m not in candidates and m not in self._dead_models:
                         candidates.append(m)
 
-                # When every model is rate-limited (per-minute quota), wait for the quota window and go again
+                # When every model is rate-limited (per-minute quota) or overloaded (503), wait for the quota window and go again
                 # instead of handing the verdicts to the much weaker keyword fallback.
                 for round_no in range(3):
                     all_rate_limited = True
@@ -165,8 +165,8 @@ class LLMClient:
                             all_rate_limited = False
                             self._errors.append(f"{model} request error: {type(exc).__name__}")
                             continue
-                        if resp.status_code != 429:
-                            all_rate_limited = False
+                        if resp.status_code not in (429, 503):
+                            all_rate_limited = False  # 503 "high demand" passes like a rate limit: wait and retry
                         if resp.status_code >= 400:
                             self._errors.append(f"{model} HTTP {resp.status_code}: {resp.text[:120]}")
                             if resp.status_code == 429 and "per day" in resp.text.lower().replace("perday", "per day"):

@@ -1006,8 +1006,26 @@ class ProductMatcherService:
                 unverified.extend(u2)
 
         if not exact_matches and unverified:
-            # Some listings that might be the product could not be opened. Saying "Not listed"
-            # here would be a guess; say we could not check instead (and do not cache it).
+            # Some listings that might be the product could not be opened, or could not be judged because
+            # the AI was unavailable. Saying "Not listed" here would be a guess; say we could not check
+            # instead (and do not cache it).
+            ai_down = [c for c in unverified if c.judged_by == "heuristic"]
+            if ai_down:
+                ai_err = (self.llm.last_error or "no answer")[:160]
+                return PlatformResult(
+                    platform=platform,
+                    platform_name=p_name,
+                    status=StockStatus.UNKNOWN,
+                    reason=(
+                        f"Couldn't verify {p_name}: {len(ai_down)} possible listing(s) need the AI picture check, "
+                        f"and the AI was unavailable. Try again in a few minutes."
+                    ),
+                    confidence=0.0,
+                    closest_rejected_note=rejected_notes[0] if rejected_notes else None,
+                    candidates_checked=len(candidates),
+                    providers_used=providers_used,
+                    warning=f"AI unavailable: {ai_err}",
+                )
             return PlatformResult(
                 platform=platform,
                 platform_name=p_name,
@@ -1217,12 +1235,28 @@ class ProductMatcherService:
                     if idx in fresh:
                         self._store_verdict(source, cand, fresh[idx])
                 verdicts.update(fresh)
+            src_code = _norm_code(source.model_code)
             for idx, cand in surviving:
                 if idx in verdicts:
                     _record(cand, "ai", verdicts[idx])
-                else:
-                    verdicts[idx] = _heuristic_verdict(source, cand)
-                    _record(cand, "heuristic", verdicts[idx])
+                    continue
+                v = _heuristic_verdict(source, cand)
+                code_hit = len(src_code) >= 5 and src_code in _norm_code(
+                    f"{cand.model_code or ''} {cand.title} {cand.url}"
+                )
+                if (
+                    self.llm.is_configured
+                    and source.category in (Category.APPAREL, Category.SNEAKERS)
+                    and not code_hit
+                ):
+                    # Clothing and shoes need the AI's picture check (design, tipping, stripes): word rules
+                    # alone pick the wrong polo. With the AI unavailable, don't guess either way.
+                    cand.judged_by, cand.verdict = "heuristic", "unverified"
+                    cand.verdict_reason = f"AI check unavailable; word rules alone said: {v.verdict} ({v.reason[:120]})"
+                    unverified.append(cand)
+                    continue
+                verdicts[idx] = v
+                _record(cand, "heuristic", v)
 
         exact_matches: list[tuple[CandidatePage, MatchVerdict]] = []
         for idx, cand in surviving:
