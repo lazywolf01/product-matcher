@@ -396,3 +396,25 @@ def test_phone_colour_names_and_5g_from_20_link_run():
     c4g = _cand("Buy Redmi A7 Pro (4GB RAM, 64GB, Black) Online - Croma", brand="Redmi", colour="Black")
     c4g.url = "https://www.croma.com/redmi-a7-pro-4gb-ram-64gb-black-/p/322535"
     assert apply_hard_guardrails(redmi, c4g) is not None
+
+
+def test_discontinued_or_disabled_buttons_are_out_of_stock():
+    # Croma keeps greyed-out Buy Now / Add to Cart buttons on a discontinued listing
+    croma_discontinued = """
+    <html><body>
+    <span class="approvalStatus-span-message">This item has been discontinued</span>
+    <button class="btn disable-btn-in-pdp disableBuyNow">Buy Now</button>
+    <button class="btn pdp-add-to-cart disable-btn-in-pdp disableCartBtn">Add to Cart</button>
+    </body></html>
+    """
+    status, _ = detect_stock_from_page(croma_discontinued)
+    assert status == StockStatus.OUT_OF_STOCK
+
+    # Disabled buttons alone are no sign of stock either way
+    disabled_only = '<html><body><button disabled>Add to Cart</button></body></html>'
+    status, _ = detect_stock_from_page(disabled_only)
+    assert status != StockStatus.IN_STOCK
+
+    active = '<html><body><button class="pdp-add-to-cart">Add to Cart</button></body></html>'
+    status, _ = detect_stock_from_page(active)
+    assert status == StockStatus.IN_STOCK

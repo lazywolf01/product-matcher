@@ -454,6 +454,14 @@ def detect_stock_from_page(
         text_source = soup.get_text(" ", strip=True)
     text_combined = f"{text_source}\n{markdown}".lower()
 
+    # A discontinued listing still shows its (greyed-out) Buy Now / Add to Cart buttons on Croma:
+    # it can't be bought, so it is out of stock.
+    if "this item has been discontinued" in text_combined or re.search(
+        r'"approvalstatus"\s*:\s*"discontinued"', (html or "").lower()
+    ):
+        signals.append("discontinued")
+        return StockStatus.OUT_OF_STOCK, signals
+
     oos_phrases = (
         "currently unavailable",
         "out of stock",
@@ -477,11 +485,17 @@ def detect_stock_from_page(
     # Important: check buyable CTAs ("Buy now", "Add to cart") BEFORE "out of stock",
     # because variant selector tiles (e.g. a sibling "1 TB Out of stock" tile on Flipkart)
     # sit inside <a>/<button> tags on the same page as an active "Buy now" button!
+    disabled_texts: list[str] = []
     if soup:
         non_variant_buttons: list[str] = []
         for b in soup.find_all(["button", "a", "input"]):
             txt = b.get_text(" ", strip=True).lower()
             if not txt:
+                continue
+            # A disabled button ("disableBuyNow", disabled="") can't be used to buy anything
+            classes = " ".join(b.get("class") or []).lower()
+            if b.has_attr("disabled") or b.get("aria-disabled") == "true" or "disable" in classes:
+                disabled_texts.append(txt)
                 continue
             # Skip sibling variant selector pills like "1 TB Out of stock" or "Red Out of stock"
             if "out of stock" in txt and re.search(r"\b(\d+\s*(?:gb|tb)|uk\s*\d+)\b", txt):
@@ -498,7 +512,10 @@ def detect_stock_from_page(
                 signals.append(f"cta:{phrase}")
                 return StockStatus.OUT_OF_STOCK, signals
 
+    disabled_joined = " | ".join(disabled_texts)
     for phrase in in_stock_phrases:
+        if phrase in disabled_joined:
+            continue  # that text is only on a greyed-out button
         if phrase in text_combined[:12000]:
             signals.append(f"text:{phrase}")
             return StockStatus.IN_STOCK, signals
