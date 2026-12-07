@@ -152,12 +152,19 @@ class LLMClient:
                     all_rate_limited = True
                     for model in candidates[:6]:
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                        for attempt in range(2):
-                            resp = await client.post(url, headers=headers, json=body)
-                            if resp.status_code in (429, 500, 503) and attempt == 0:
-                                await asyncio.sleep(2.0)  # rate limit / overloaded: one short retry
-                                continue
-                            break
+                        try:
+                            for attempt in range(2):
+                                resp = await client.post(url, headers=headers, json=body)
+                                if resp.status_code in (429, 500, 503) and attempt == 0:
+                                    await asyncio.sleep(2.0)  # rate limit / overloaded: one short retry
+                                    continue
+                                break
+                        except httpx.TransportError as exc:
+                            # One model hanging or dropping the connection must not end the whole check:
+                            # note it and try the next model.
+                            all_rate_limited = False
+                            self._errors.append(f"{model} request error: {type(exc).__name__}")
+                            continue
                         if resp.status_code != 429:
                             all_rate_limited = False
                         if resp.status_code >= 400:
