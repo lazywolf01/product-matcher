@@ -418,3 +418,23 @@ def test_discontinued_or_disabled_buttons_are_out_of_stock():
     active = '<html><body><button class="pdp-add-to-cart">Add to Cart</button></body></html>'
     status, _ = detect_stock_from_page(active)
     assert status == StockStatus.IN_STOCK
+
+
+def test_tv_listing_without_our_code_but_with_sibling_codes_is_rejected():
+    from app.services.matcher import _page_code_tokens
+
+    sony = _src("Sony BRAVIA 2M2 55 inch K-55S25BM2", Category.TELEVISIONS, "BRAVIA 2M2",
+                brand="Sony", model_code="K-55S25BM2", screen_size_inches=55.0)
+    # Spec table missing (scraper copy); the page names only related models
+    page = ('<img src="https://x/television/2/6/2/k-55s25m2-sony-original-imahe39.jpeg">'
+            '<div>SONY BRAVIA 2 II 138.8 cm (55 inch) K-55S25EM2</div>')
+    wrong = _cand("SONY BRAVIA 2 II 139 cm (55 inch) Ultra HD (4K) LED Smart Google TV", brand="Sony",
+                  screen_size_inches=55.0, page_code_tokens=_page_code_tokens(page))
+    v = apply_hard_guardrails(sony, wrong)
+    assert v is not None and v.verdict == "different_product"
+
+    # Our code appears (image name) next to siblings: not rejected by this rule
+    page_ok = page + '<img src="https://x/television/a/b/c/k-55s25bm2-sony-original-imah1.jpeg">'
+    right = _cand("SONY BRAVIA 2 II 139 cm (55 inch) Ultra HD (4K) LED Smart Google TV", brand="Sony",
+                  screen_size_inches=55.0, page_code_tokens=_page_code_tokens(page_ok))
+    assert apply_hard_guardrails(sony, right) is None

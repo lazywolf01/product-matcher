@@ -79,6 +79,8 @@ class CandidatePage(BaseModel):
     availability: Optional[StockStatus] = None
     availability_signals: list[str] = Field(default_factory=list)
     raw_text: str = ""
+    # Model-code-like tokens anywhere on the page (normalised), for TV model-code checks
+    page_code_tokens: list[str] = Field(default_factory=list)
     # Store's own model/collection name (Myntra "Collection Name": "Court Vision Alta")
     collection_name: Optional[str] = None
     # Other colours of the same product on the store: [{"label": "Maroon", "url": "https://..."}]

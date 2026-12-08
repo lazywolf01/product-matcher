@@ -313,11 +313,26 @@ def parse_candidate_page(
         availability=availability,
         availability_signals=signals,
         raw_text=combined_text[:3500],
+        page_code_tokens=_page_code_tokens(f"{html or ''} {markdown or ''}"),
         collection_name=collection_name,
         colour_variants=colour_variants,
         fetch_provider=provider,
         fetch_error=error,
     )
+
+
+def _page_code_tokens(text: str) -> list[str]:
+    """Every model-code-like token on the page (letters and digits, 5-20 chars, normalised), for TV code checks."""
+    toks = set()
+    # "/" splits tokens: in ".../television/2/6/2/k-55s25m2-sony-original-imah..." the code starts after it
+    for raw in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]{3,60}", text or ""):
+        # "k-55s25m2-sony-original-imah..." (an image name) holds the code as its first parts
+        parts = raw.split("-")
+        for i in range(1, min(len(parts), 4) + 1):
+            t = _norm_code("-".join(parts[:i]))
+            if 5 <= len(t) <= 20 and re.search(r"\d", t) and re.search(r"[a-z]", t):
+                toks.add(t)
+    return sorted(toks)
 
 
 GENERIC_MODEL_WORDS = {
@@ -499,13 +514,13 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     # The listing's own spec table ("Model Name  K-55S25M2") is the truth; the rest of the page
     # also lists related models, so read this field first and compare strictly.
     if source.category == Category.TELEVISIONS and len(_norm_code(source.model_code)) >= 5:
+        src_code = _norm_code(source.model_code)
         spec_raw = cand.model_code
         if not spec_raw:
             m_spec = re.search(r"Model (?:Name|Number)[\s:|*]*((?=[A-Z0-9\-/]*\d)[A-Z0-9][A-Z0-9\-/]{4,})", cand.raw_text or "")
             spec_raw = m_spec.group(1) if m_spec else None
         if spec_raw:
             spec_code = _norm_code(spec_raw)
-            src_code = _norm_code(source.model_code)
             if spec_code[:4] == src_code[:4] and spec_code != src_code and not (
                 src_code.startswith(spec_code) and len(spec_code) < len(src_code) - 1
             ):
@@ -513,6 +528,24 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     verdict="different_product",
                     confidence=0.95,
                     reason=f"Different model code on the listing ({spec_raw} vs {source.model_code}).",
+                    brand_match=True,
+                )
+        elif cand.page_code_tokens and not any(src_code in t for t in cand.page_code_tokens):
+            # The listing's own spec table didn't load (Flipkart via a scraper), but the page names
+            # related models of the same family (K-55S25M2, K-55S25EM2) and never ours (K-55S25BM2):
+            # the series name alone ("BRAVIA 2 II 55") can't tell them apart, so this isn't confirmed.
+            family = [
+                t for t in cand.page_code_tokens
+                if t[:6] == src_code[:6] and t != src_code and not src_code.startswith(t)
+            ]
+            if family:
+                return MatchVerdict(
+                    verdict="different_product",
+                    confidence=0.85,
+                    reason=(
+                        f"Model code {source.model_code} is nowhere on the listing; the page names related "
+                        f"models instead ({', '.join(family[:3])})."
+                    ),
                     brand_match=True,
                 )
 
