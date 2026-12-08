@@ -558,8 +558,13 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
         # two letters + four digits): a different code is a different product.
         def _shape(c: str) -> str:
             return re.sub(r"\d", "9", re.sub(r"[a-z]", "a", c))
-        same_family = src_code[:3] == own_code[:3] or _shape(src_code) == _shape(own_code)
-        if len(src_code) >= 5 and len(own_code) >= 5 and same_family and src_code != own_code:
+        # Only letter+digit codes compare by format: plain numbers of equal length (Puma "68709349" vs
+        # Myntra's own listing number "30850261") say nothing about each other.
+        same_shape = bool(re.search(r"[a-z]", src_code)) and _shape(src_code) == _shape(own_code)
+        same_family = src_code[:3] == own_code[:3] or same_shape
+        # The store's own listing number (Myntra ".../30850258/buy") is not a style code
+        store_id = own_code in {_norm_code(k.split(":", 1)[-1]) for k in _listing_keys(cand.url)}
+        if not store_id and len(src_code) >= 5 and len(own_code) >= 5 and same_family and src_code != own_code:
             return MatchVerdict(
                 verdict="different_product",
                 confidence=0.95,

@@ -473,3 +473,17 @@ def test_other_style_code_and_department_gender_reject_womens_jersey():
     right.url = "https://www.flipkart.com/adidas-graphic-print-men-crew-neck-red-t-shirt/p/itm7c11def2232b6"
     v = apply_hard_guardrails(mufc, right)
     assert v is None or v.verdict == "exact_match"
+
+
+def test_myntra_listing_number_is_not_a_style_code():
+    polo = _src("Puma Ess Logo Polo M", Category.APPAREL, "Ess Logo Polo M", brand="Puma",
+                model_code="68709349", colour="Red")
+    myntra = _cand("Puma Men Logo Polo", platform=Platform.MYNTRA, brand="Puma", model_code="30850258", colour="Red")
+    myntra.url = "https://www.myntra.com/tshirts/puma/puma-mens-logo-polo---red/30850258/buy"
+    v = apply_hard_guardrails(polo, myntra)
+    assert v is None or v.verdict != "different_product" or "style code" not in v.reason
+    # A real, different Puma code on the listing still rejects it
+    other = _cand("Puma Men Polo", brand="Puma", model_code="68709301", colour="Red")
+    other.url = "https://www.flipkart.com/puma-solid-men-polo-neck-red-t-shirt/p/itmc9c78cee665be"
+    v = apply_hard_guardrails(polo, other)
+    assert v is not None and v.verdict == "different_product"
