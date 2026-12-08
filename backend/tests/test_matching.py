@@ -188,6 +188,7 @@ async def test_end_to_end_pipeline_mocked(monkeypatch):
         queries: list[str],
         max_candidates: int = 4,
         exclude_accessories: bool = False,
+        max_queries: int = 4,
     ):
         if platform == Platform.FLIPKART:
             return [SearchHit(url="https://www.flipkart.com/oneplus-12r/p/itm1?pid=123", title="OnePlus 12R 128GB")]
@@ -438,3 +439,17 @@ def test_tv_listing_without_our_code_but_with_sibling_codes_is_rejected():
     right = _cand("SONY BRAVIA 2 II 139 cm (55 inch) Ultra HD (4K) LED Smart Google TV", brand="Sony",
                   screen_size_inches=55.0, page_code_tokens=_page_code_tokens(page_ok))
     assert apply_hard_guardrails(sony, right) is None
+
+
+def test_same_style_code_beats_missing_model_number_in_title():
+    tiro = _src("adidas Men TIRO 23 JSY Jerseys TENABL/White L", Category.APPAREL, "TIRO 23 JSY",
+                brand="adidas", model_code="HR4608", colour="Blue")
+    cand = _cand("ADIDAS Striped Men Crew Neck Blue T-Shirt", brand="ADIDAS", model_code="HR4608", colour="Blue")
+    cand.url = "https://www.flipkart.com/adidas-striped-men-crew-neck-blue-t-shirt/p/itmc1a604341ed7d"
+    v = apply_hard_guardrails(tiro, cand)
+    assert v is None or v.verdict == "exact_match"
+
+    # Without the code, the title's missing "23" still rejects it
+    cand.model_code = None
+    v = apply_hard_guardrails(tiro, cand)
+    assert v is not None and v.verdict == "different_product"

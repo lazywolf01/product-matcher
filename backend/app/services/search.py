@@ -254,11 +254,12 @@ class SerperSearchClient:
         queries: list[str],
         max_candidates: int = 4,
         exclude_accessories: bool = False,
+        max_queries: int = 4,
     ) -> list[SearchHit]:
-        # Run every query (at most 4) and interleave their results, so a later, more precise query
+        # Run every query (at most max_queries) and interleave their results, so a later, more precise query
         # still contributes even when the first one already returned many listings.
         per_query: list[list[SearchHit]] = []
-        for q in queries[:4]:
+        for q in queries[:max_queries]:
             raw_hits = await self.search_raw(q, num=10)
             valid = []
             for hit in raw_hits:

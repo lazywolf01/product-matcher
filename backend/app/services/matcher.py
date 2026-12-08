@@ -719,8 +719,11 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                 reason=f"Listing is for {cand_g}, source is for {src_g} ({cand.title[:50]}).",
                 brand_match=True,
             )
-        # Model numbers ("24/25", "TIRO 23", "Revolution 8", "3.0") must match when the listing names a model
-        if not _is_generic_title(source, cand):
+        # Model numbers ("24/25", "TIRO 23", "Revolution 8", "3.0") must match when the listing names a model.
+        # The listing's own style code equal to ours (Flipkart "Style Code HR4608") already proves the product,
+        # whatever its title says ("ADIDAS Striped Men Crew Neck Blue T-Shirt").
+        same_style_code = len(_norm_code(source.model_code)) >= 5 and _norm_code(cand.model_code) == _norm_code(source.model_code)
+        if not same_style_code and not _is_generic_title(source, cand):
             src_nums = set(re.findall(r"\d+(?:\.\d+)?", source.model_name))
             cand_nums = set(re.findall(r"\d+(?:\.\d+)?", f"{cand.title} {cand.url.replace('-', ' ')}"))
             if src_nums and not src_nums <= cand_nums:
@@ -974,6 +977,13 @@ class ProductMatcherService:
         # "TIRO 23 JSY", colour "SHIMMER/LT COGNAC-SAIL") often miss listings a plain query finds.
         simple = [f"site:{platform.value}.com {q}" for q in _simple_queries(source)]
         queries = [queries[0], *[q for q in simple if q not in queries], *queries[1:]]
+        max_queries = 4
+        if source.category in (Category.APPAREL, Category.SNEAKERS) and len(_norm_code(source.model_code)) >= 5:
+            # Stores print the style code on the listing ("Style Code HR4608") even when the title is plain
+            # ("ADIDAS Striped Men Crew Neck Blue T-Shirt"); Google finds those listings by the code.
+            code_q = f"site:{platform.value}.com {source.brand} {source.model_code}"
+            queries = [queries[0], code_q, *[q for q in queries[1:] if q != code_q]]
+            max_queries = 5
 
         exclude_acc = source.category in (Category.SMARTPHONES, Category.TELEVISIONS)
         hits = await self.search.search_platform(
@@ -981,6 +991,7 @@ class ProductMatcherService:
             queries,
             max_candidates=12,
             exclude_accessories=exclude_acc,
+            max_queries=max_queries,
         )
         # Always also search the store itself and merge its top results with the web search results:
         # web search misses new listings, the store's own search finds them.

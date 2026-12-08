@@ -64,7 +64,7 @@ class FakeSearch:
     def __init__(self, hits: list[SearchHit]) -> None:
         self.hits = hits
 
-    async def search_platform(self, platform, queries, max_candidates=4, exclude_accessories=False):
+    async def search_platform(self, platform, queries, max_candidates=4, exclude_accessories=False, max_queries=4):
         return list(self.hits)
 
     async def search_raw(self, query, num=8):
