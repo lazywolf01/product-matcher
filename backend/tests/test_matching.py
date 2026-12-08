@@ -453,3 +453,23 @@ def test_same_style_code_beats_missing_model_number_in_title():
     cand.model_code = None
     v = apply_hard_guardrails(tiro, cand)
     assert v is not None and v.verdict == "different_product"
+
+
+def test_other_style_code_and_department_gender_reject_womens_jersey():
+    mufc = _src("adidas x Manchester United 24/25 Home Jersey Round Neck Football Tee", Category.APPAREL,
+                "Manchester United 24/25 Home Jersey", brand="adidas", model_code="IU1397", colour="Red",
+                raw_specs={"Department\n   ‏": "Men"})
+    womens = _cand("ADIDAS Printed Women Crew Neck Red T-Shirt", brand="ADIDAS", model_code="IT1973", colour="MUFRED")
+    womens.url = "https://www.flipkart.com/adidas-printed-women-crew-neck-red-t-shirt/p/itm0e92fac205989"
+    v = apply_hard_guardrails(mufc, womens)
+    assert v is not None and v.verdict == "different_product"
+
+    # No style code on the listing: the women's cut is still rejected through Amazon's "Department: Men"
+    womens.model_code = None
+    v = apply_hard_guardrails(mufc, womens)
+    assert v is not None and v.verdict == "different_product" and "women" in v.reason
+
+    right = _cand("ADIDAS Graphic Print Men Crew Neck Red T-Shirt", brand="ADIDAS", model_code="IU1397", colour="MUFRED")
+    right.url = "https://www.flipkart.com/adidas-graphic-print-men-crew-neck-red-t-shirt/p/itm7c11def2232b6"
+    v = apply_hard_guardrails(mufc, right)
+    assert v is None or v.verdict == "exact_match"

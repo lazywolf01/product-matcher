@@ -554,7 +554,12 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
     if source.category in (Category.APPAREL, Category.SNEAKERS) and cand.model_code:
         src_code = _norm_code(source.model_code)
         own_code = _norm_code(cand.model_code)
-        if len(src_code) >= 5 and len(own_code) >= 5 and src_code[:3] == own_code[:3] and src_code != own_code:
+        # Same family ("USTSHS1533" vs "USTSH1185") or same code format ("IU1397" vs "IT1973", adidas'
+        # two letters + four digits): a different code is a different product.
+        def _shape(c: str) -> str:
+            return re.sub(r"\d", "9", re.sub(r"[a-z]", "a", c))
+        same_family = src_code[:3] == own_code[:3] or _shape(src_code) == _shape(own_code)
+        if len(src_code) >= 5 and len(own_code) >= 5 and same_family and src_code != own_code:
             return MatchVerdict(
                 verdict="different_product",
                 confidence=0.95,
@@ -710,7 +715,9 @@ def apply_hard_guardrails(source: CanonicalProduct, cand: CandidatePage) -> Opti
                     brand_match=True,
                 )
         # Gender: a women's listing is not the men's product (and vice versa); unisex matches both
-        src_g = _gender(f"{source.title} {source.model_name}")
+        # Amazon often states it only in the spec table ("Department: Men"), not the title
+        dept = next((v for k, v in source.raw_specs.items() if k.strip().lower().startswith("department")), "")
+        src_g = _gender(f"{source.title} {source.model_name}") or _gender(str(dept))
         cand_g = _gender(f"{cand.title} {cand.url.replace('-', ' ')}")
         if src_g and cand_g and src_g != cand_g and "unisex" not in (src_g, cand_g):
             return MatchVerdict(
